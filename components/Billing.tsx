@@ -64,6 +64,10 @@ export const Billing: React.FC<BillingProps> = ({
   const [step, setStep] = useState<'patient' | 'product' | 'payment' | 'review'>('patient');
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [filterOnlyDue, setFilterOnlyDue] = useState(false);
+  const [showOutstandingModal, setShowOutstandingModal] = useState(false);
+  const [outstandingSearch, setOutstandingSearch] = useState('');
+  const [outstandingSortBy, setOutstandingSortBy] = useState<'due_desc' | 'date_desc'>('due_desc');
   const autoOpenedRef = useRef<string | null>(null);
 
   const handleCloseReview = () => {
@@ -81,6 +85,10 @@ export const Billing: React.FC<BillingProps> = ({
   useEffect(() => {
     if (!backHandlerRef) return;
     const handler = () => {
+      if (showOutstandingModal) {
+        setShowOutstandingModal(false);
+        return true;
+      }
       if (viewMode !== 'list') {
         handleCloseReview();
         return true;
@@ -93,7 +101,7 @@ export const Billing: React.FC<BillingProps> = ({
         backHandlerRef.current = null;
       }
     };
-  }, [viewMode, backHandlerRef]);
+  }, [viewMode, showOutstandingModal, backHandlerRef]);
 
   useEffect(() => {
     if (prefilledInvoiceData) {
@@ -591,7 +599,7 @@ export const Billing: React.FC<BillingProps> = ({
   }, [hospitals, invoices]);
 
   // Filter logic and statistics calculation
-  const filteredInvoices = useMemo(() => {
+  const baseFilteredInvoices = useMemo(() => {
     return (invoices || []).filter(inv => {
       const hospName = getInvoiceHospitalName(inv);
       const matchesSearch = inv.id.toLowerCase().includes(searchTerm.toLowerCase()) || 
@@ -622,25 +630,61 @@ export const Billing: React.FC<BillingProps> = ({
     });
   }, [invoices, searchTerm, filterStartDate, filterEndDate, filterHospital, hospitals]);
 
+  const filteredInvoices = useMemo(() => {
+    if (!filterOnlyDue) return baseFilteredInvoices;
+    return baseFilteredInvoices.filter(inv => inv.status !== 'Cancelled' && (inv.balanceDue || 0) > 0);
+  }, [baseFilteredInvoices, filterOnlyDue]);
+
+  const outstandingInvoicesAll = useMemo(() => {
+    return baseFilteredInvoices.filter(inv => inv.status !== 'Cancelled' && (inv.balanceDue || 0) > 0);
+  }, [baseFilteredInvoices]);
+
+  const outstandingInvoicesModalList = useMemo(() => {
+    const q = outstandingSearch.trim().toLowerCase();
+    const list = outstandingInvoicesAll.filter(inv => {
+      if (!q) return true;
+      const hospName = getInvoiceHospitalName(inv);
+      return (
+        inv.id.toLowerCase().includes(q) ||
+        inv.patientName.toLowerCase().includes(q) ||
+        (inv.patientDetails?.phone || '').toLowerCase().includes(q) ||
+        hospName.toLowerCase().includes(q)
+      );
+    });
+
+    return [...list].sort((a, b) => {
+      if (outstandingSortBy === 'due_desc') {
+        const diff = (b.balanceDue || 0) - (a.balanceDue || 0);
+        if (diff !== 0) return diff;
+      }
+      const dateDiff = new Date(b.date).getTime() - new Date(a.date).getTime();
+      if (dateDiff !== 0) return dateDiff;
+      return b.id.localeCompare(a.id, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }, [outstandingInvoicesAll, outstandingSearch, outstandingSortBy, hospitals]);
+
   const billingStats = useMemo(() => {
     let totalSales = 0;
     let totalOutstanding = 0;
     let totalReceived = 0;
     let activeInvoicesCount = 0;
     let totalUnits = 0;
+    let dueInvoicesCount = 0;
 
-    filteredInvoices.forEach(inv => {
+    baseFilteredInvoices.forEach(inv => {
       if (inv.status === 'Cancelled') return;
       activeInvoicesCount += 1;
       totalSales += inv.finalTotal;
-      totalOutstanding += (inv.balanceDue || 0);
+      const due = inv.balanceDue || 0;
+      totalOutstanding += due;
+      if (due > 0) dueInvoicesCount += 1;
       const collectedForInv = inv.payments.reduce((sum, p) => sum + p.amount, 0);
       totalReceived += collectedForInv;
       totalUnits += inv.items.reduce((s, it) => s + (it.qty || 1), 0);
     });
 
-    return { totalSales, totalOutstanding, totalReceived, activeInvoicesCount, totalUnits };
-  }, [filteredInvoices]);
+    return { totalSales, totalOutstanding, totalReceived, activeInvoicesCount, totalUnits, dueInvoicesCount };
+  }, [baseFilteredInvoices]);
 
   // Table Scroll & View State
   const tableContainerRef = useRef<HTMLDivElement>(null);
@@ -815,6 +859,41 @@ export const Billing: React.FC<BillingProps> = ({
     document.body.removeChild(link);
   };
 
+  const exportOutstandingCSV = () => {
+    if (outstandingInvoicesModalList.length === 0) return;
+    const escapeCSV = (val: any) => {
+      if (val === null || val === undefined) return '""';
+      const str = String(val).replace(/"/g, '""');
+      return `"${str}"`;
+    };
+    const headers = ['Invoice No', 'Date', 'Patient Name', 'Phone', 'Hospital / Center', 'Grand Total', 'Paid Amount', 'Balance Due', 'Status'];
+    const rows = outstandingInvoicesModalList.map(inv => {
+      const paid = Math.max(0, inv.finalTotal - (inv.balanceDue || 0));
+      return [
+        escapeCSV(inv.id),
+        escapeCSV(inv.date),
+        escapeCSV(inv.patientName),
+        escapeCSV(inv.patientDetails?.phone || 'N/A'),
+        escapeCSV(getInvoiceHospitalName(inv) || 'Direct / Self'),
+        inv.finalTotal.toFixed(2),
+        paid.toFixed(2),
+        (inv.balanceDue || 0).toFixed(2),
+        escapeCSV(inv.paymentStatus)
+      ];
+    });
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.setAttribute('href', url);
+    link.setAttribute('download', `outstanding_due_invoices_${new Date().toISOString().split('T')[0]}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   if (viewMode === 'list') {
       return (
           <div className="space-y-6">
@@ -867,16 +946,32 @@ export const Billing: React.FC<BillingProps> = ({
                     </p>
                   </div>
                 </div>
-                <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-red-50 flex items-center gap-4 transition hover:shadow-xl group">
-                  <div className="p-3.5 bg-red-50 rounded-2xl text-red-500 group-hover:scale-110 transition-transform"><AlertCircle size={26}/></div>
-                  <div className="min-w-0">
-                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Net Outstanding</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOutstandingSearch('');
+                    setShowOutstandingModal(true);
+                  }}
+                  className="bg-white p-5 rounded-[2rem] shadow-sm border border-red-100 hover:border-red-300 flex items-center gap-4 transition hover:shadow-xl hover:ring-2 hover:ring-red-100 group text-left cursor-pointer w-full"
+                  title="Click to view all invoices with pending dues"
+                >
+                  <div className="p-3.5 bg-red-50 rounded-2xl text-red-500 group-hover:scale-110 transition-transform shrink-0"><AlertCircle size={26}/></div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest truncate">Net Outstanding</p>
+                      <ChevronRight size={14} className="text-red-400 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                    </div>
                     <p className="text-2xl font-black text-red-600 tracking-tighter">₹{billingStats.totalOutstanding.toLocaleString('en-IN')}</p>
-                    <p className="text-[9px] font-bold text-rose-500 mt-0.5">
-                      {billingStats.totalOutstanding > 0 ? 'Pending Collection' : 'Nil Balance'}
+                    <p className="text-[9px] font-bold text-rose-500 mt-0.5 flex items-center gap-1">
+                      {billingStats.dueInvoicesCount > 0 ? (
+                        <>
+                          <span>{billingStats.dueInvoicesCount} Due Invoice{billingStats.dueInvoicesCount > 1 ? 's' : ''}</span>
+                          <span className="text-rose-400 underline">• View List</span>
+                        </>
+                      ) : 'Nil Balance'}
                     </p>
                   </div>
-                </div>
+                </button>
                 <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-indigo-50 flex items-center gap-4 transition hover:shadow-xl group">
                   <div className="p-3.5 bg-indigo-50 rounded-2xl text-indigo-600 group-hover:scale-110 transition-transform"><FileText size={26}/></div>
                   <div className="min-w-0">
@@ -969,13 +1064,14 @@ export const Billing: React.FC<BillingProps> = ({
                 </div>
 
                 {/* Reset all filters button if active */}
-                {(searchTerm || filterStartDate || filterEndDate || filterHospital !== 'all') && (
+                {(searchTerm || filterStartDate || filterEndDate || filterHospital !== 'all' || filterOnlyDue) && (
                   <button
                     onClick={() => {
                       setSearchTerm('');
                       setFilterStartDate('');
                       setFilterEndDate('');
                       setFilterHospital('all');
+                      setFilterOnlyDue(false);
                     }}
                     className="px-4 py-2.5 bg-red-50 text-red-600 hover:bg-red-100 rounded-2xl text-[10px] font-black uppercase tracking-wider transition whitespace-nowrap flex items-center justify-center gap-1.5"
                     title="Reset All Filters"
@@ -988,11 +1084,24 @@ export const Billing: React.FC<BillingProps> = ({
               <div className="bg-white rounded-[2rem] shadow-sm overflow-hidden border border-gray-100 flex flex-col">
                 {/* Table Header Control Bar: Scroll Buttons & View Toggle */}
                 <div className="p-4 sm:p-5 bg-gradient-to-r from-slate-50 via-blue-50/40 to-slate-50 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-black uppercase tracking-wider bg-[#3159a6] text-white shadow-xs">
                       <FileText size={14} />
                       {filteredInvoices.length} Invoices
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setFilterOnlyDue(prev => !prev)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition cursor-pointer ${
+                        filterOnlyDue
+                          ? 'bg-red-600 text-white border-red-600 shadow-sm'
+                          : 'bg-white text-red-600 border-red-200 hover:bg-red-50'
+                      }`}
+                      title="Toggle showing only invoices with pending dues"
+                    >
+                      <AlertCircle size={13} />
+                      {filterOnlyDue ? `Due Only (${billingStats.dueInvoicesCount}) ×` : `Due Only (${billingStats.dueInvoicesCount})`}
+                    </button>
                     {filterHospital !== 'all' && (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[10px] font-black uppercase tracking-wider bg-blue-100/70 text-[#3159a6]">
                         <Building2 size={12} /> {filterHospital === 'direct' ? 'Direct / Self' : filterHospital}
@@ -1356,7 +1465,7 @@ export const Billing: React.FC<BillingProps> = ({
               )}
 
               {showCollectModal && collectingInvoice && (
-                  <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[110] p-4 animate-fade-in">
+                  <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[120] p-4 animate-fade-in">
                       <div className="bg-white rounded-[2.5rem] shadow-2xl w-full max-w-md overflow-hidden border-4 border-white">
                           <div className="bg-blue-600 p-6 text-white flex justify-between items-center">
                               <h3 className="font-black uppercase tracking-widest text-xs ml-2">Record Outstanding Payment</h3>
@@ -1411,6 +1520,255 @@ export const Billing: React.FC<BillingProps> = ({
                           </div>
                       </div>
                   </div>
+              )}
+
+              {/* Outstanding Invoices Breakdown Modal */}
+              {showOutstandingModal && (
+                <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[105] p-4 animate-fade-in">
+                  <div className="bg-white rounded-[2.5rem] shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden border-4 border-white">
+                    {/* Modal Header */}
+                    <div className="bg-gradient-to-r from-red-600 via-rose-600 to-red-700 p-6 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4 shrink-0">
+                      <div className="flex items-center gap-4">
+                        <div className="p-3 bg-white/15 rounded-2xl backdrop-blur-sm">
+                          <AlertCircle size={26} />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2.5 flex-wrap">
+                            <h3 className="font-black uppercase tracking-widest text-sm">Net Outstanding Breakdown</h3>
+                            <span className="px-2.5 py-0.5 rounded-full bg-white/20 text-[10px] font-black uppercase tracking-wider">
+                              {outstandingInvoicesAll.length} Invoice{outstandingInvoicesAll.length !== 1 ? 's' : ''}
+                            </span>
+                          </div>
+                          <p className="text-rose-100 text-xs font-bold mt-1">
+                            Total Pending Collection: <span className="text-white font-black text-base">₹{billingStats.totalOutstanding.toLocaleString('en-IN')}</span>
+                            {filterHospital !== 'all' ? ` • ${filterHospital === 'direct' ? 'Direct / Self' : filterHospital}` : ''}
+                            {(filterStartDate || filterEndDate) ? ` • ${filterStartDate || 'Start'} to ${filterEndDate || 'Now'}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowOutstandingModal(false)}
+                        className="self-end sm:self-auto p-2 bg-white/10 hover:bg-white/20 rounded-xl transition cursor-pointer"
+                        title="Close"
+                      >
+                        <X size={22} />
+                      </button>
+                    </div>
+
+                    {/* Modal Toolbar */}
+                    <div className="p-4 sm:px-6 bg-slate-50 border-b border-gray-200 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 shrink-0">
+                      <div className="relative flex-1">
+                        <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
+                        <input
+                          type="text"
+                          value={outstandingSearch}
+                          onChange={e => setOutstandingSearch(e.target.value)}
+                          placeholder="Search by Invoice No, Patient Name, Phone, or Hospital..."
+                          className="w-full pl-10 pr-8 py-2.5 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:border-red-400 transition"
+                        />
+                        {outstandingSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setOutstandingSearch('')}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center bg-white border border-gray-200 rounded-xl p-1">
+                          <button
+                            type="button"
+                            onClick={() => setOutstandingSortBy('due_desc')}
+                            className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${
+                              outstandingSortBy === 'due_desc' ? 'bg-red-600 text-white' : 'text-gray-500 hover:text-gray-800'
+                            }`}
+                          >
+                            Highest Due
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOutstandingSortBy('date_desc')}
+                            className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${
+                              outstandingSortBy === 'date_desc' ? 'bg-red-600 text-white' : 'text-gray-500 hover:text-gray-800'
+                            }`}
+                          >
+                            Latest Date
+                          </button>
+                        </div>
+
+                        {outstandingInvoicesAll.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFilterOnlyDue(true);
+                                setShowOutstandingModal(false);
+                              }}
+                              className="px-3.5 py-2 bg-[#3159a6] hover:bg-slate-800 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition cursor-pointer"
+                            >
+                              Show in Main Table
+                            </button>
+                            <button
+                              type="button"
+                              onClick={exportOutstandingCSV}
+                              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition cursor-pointer"
+                            >
+                              <Download size={14} /> Export CSV
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Modal Body: Due Invoices Table */}
+                    <div className="flex-1 overflow-y-auto custom-scrollbar">
+                      {outstandingInvoicesModalList.length === 0 ? (
+                        <div className="p-16 text-center space-y-3">
+                          <div className="w-16 h-16 bg-emerald-50 text-emerald-500 rounded-full flex items-center justify-center mx-auto">
+                            <CheckCircle2 size={34} />
+                          </div>
+                          <h4 className="text-base font-black text-gray-800 uppercase tracking-tight">
+                            {outstandingInvoicesAll.length === 0 ? 'Nil Balance — All Clear!' : 'No Matching Due Invoices'}
+                          </h4>
+                          <p className="text-xs text-gray-500 font-medium">
+                            {outstandingInvoicesAll.length === 0
+                              ? 'There are no invoices with pending dues under the current filters.'
+                              : 'Try clearing your search text inside this dialog.'}
+                          </p>
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse">
+                          <thead className="sticky top-0 bg-slate-900 text-slate-300 text-[10px] font-black uppercase tracking-widest z-10">
+                            <tr>
+                              <th className="p-4">Invoice & Date</th>
+                              <th className="p-4">Patient Details</th>
+                              <th className="p-4">Hospital / Center</th>
+                              <th className="p-4 text-right">Bill Total</th>
+                              <th className="p-4 text-right">Paid</th>
+                              <th className="p-4 text-right">Due Amount</th>
+                              <th className="p-4 text-center">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100 text-sm">
+                            {outstandingInvoicesModalList.map(inv => {
+                              const hospName = getInvoiceHospitalName(inv);
+                              const paidAmount = Math.max(0, inv.finalTotal - (inv.balanceDue || 0));
+                              return (
+                                <tr key={inv.id} className="hover:bg-rose-50/40 transition">
+                                  <td className="p-4 whitespace-nowrap">
+                                    <a
+                                      href={`?view=billing&invoiceId=${encodeURIComponent(inv.id)}`}
+                                      onClick={(e) => {
+                                        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                                          e.preventDefault();
+                                          setShowOutstandingModal(false);
+                                          handleEditInvoice(inv, 'review');
+                                          try {
+                                            window.history.pushState(null, '', `?view=billing&invoiceId=${encodeURIComponent(inv.id)}`);
+                                          } catch(err) {}
+                                        }
+                                      }}
+                                      className="font-black text-[#3159a6] hover:underline block"
+                                      title="Open Invoice Details (Right click to open in new tab)"
+                                    >
+                                      {inv.id}
+                                    </a>
+                                    <span className="text-[11px] font-bold text-gray-400">
+                                      {new Date(inv.date).toLocaleDateString('en-IN')}
+                                    </span>
+                                  </td>
+                                  <td className="p-4">
+                                    <p className="font-black text-gray-800 uppercase tracking-tight text-xs">{inv.patientName}</p>
+                                    {inv.patientDetails?.phone && (
+                                      <p className="text-[11px] font-mono text-gray-500 mt-0.5">{inv.patientDetails.phone}</p>
+                                    )}
+                                  </td>
+                                  <td className="p-4 whitespace-nowrap">
+                                    {hospName ? (
+                                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-blue-50 text-[#3159a6] border border-blue-100">
+                                        <Building2 size={11} />
+                                        {hospName}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] font-bold uppercase text-gray-400">Direct / Self</span>
+                                    )}
+                                  </td>
+                                  <td className="p-4 text-right font-bold text-gray-700 whitespace-nowrap">
+                                    ₹{inv.finalTotal.toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="p-4 text-right font-bold text-emerald-600 whitespace-nowrap">
+                                    ₹{paidAmount.toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="p-4 text-right whitespace-nowrap">
+                                    <span className="font-black text-red-600 text-base">
+                                      ₹{(inv.balanceDue || 0).toLocaleString('en-IN')}
+                                    </span>
+                                    <div>
+                                      <span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider ${
+                                        inv.paymentStatus === 'Partial' ? 'bg-orange-50 text-orange-700' : 'bg-red-50 text-red-700'
+                                      }`}>
+                                        {inv.paymentStatus}
+                                      </span>
+                                    </div>
+                                  </td>
+                                  <td className="p-4 text-center whitespace-nowrap">
+                                    <div className="flex items-center justify-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => openCollectModal(inv)}
+                                        disabled={(inv.balanceDue || 0) <= 0.5}
+                                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm transition cursor-pointer disabled:opacity-40"
+                                        title="Collect Due Payment"
+                                      >
+                                        <Wallet size={13} /> Collect
+                                      </button>
+                                      <a
+                                        href={`?view=billing&invoiceId=${encodeURIComponent(inv.id)}`}
+                                        onClick={(e) => {
+                                          if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                                            e.preventDefault();
+                                            setShowOutstandingModal(false);
+                                            handleEditInvoice(inv, 'review');
+                                            try {
+                                              window.history.pushState(null, '', `?view=billing&invoiceId=${encodeURIComponent(inv.id)}`);
+                                            } catch(err) {}
+                                          }
+                                        }}
+                                        className="p-1.5 text-[#3159a6] hover:bg-blue-50 rounded-lg transition inline-flex items-center justify-center cursor-pointer"
+                                        title="View Invoice (Right click to open in new tab)"
+                                      >
+                                        <Eye size={16} />
+                                      </a>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+
+                    {/* Modal Footer */}
+                    {outstandingInvoicesModalList.length > 0 && (
+                      <div className="p-4 sm:px-6 bg-slate-50 border-t border-gray-200 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
+                        <span className="font-bold text-gray-500">
+                          Showing <span className="font-black text-gray-800">{outstandingInvoicesModalList.length}</span> of {outstandingInvoicesAll.length} due invoice{outstandingInvoicesAll.length !== 1 ? 's' : ''}
+                        </span>
+                        <div className="flex items-center gap-4">
+                          <span className="font-bold text-gray-500 uppercase text-[10px] tracking-wider">Filtered Due Total:</span>
+                          <span className="text-lg font-black text-red-600">
+                            ₹{outstandingInvoicesModalList.reduce((sum, inv) => sum + (inv.balanceDue || 0), 0).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
           </div>
       );
