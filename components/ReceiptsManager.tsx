@@ -150,6 +150,7 @@ export const ReceiptsManager: React.FC<ReceiptsManagerProps> = ({ invoices, logo
 
   return (
     <div className="space-y-6">
+      <div className="space-y-6 print:hidden">
        <div className="flex justify-between items-center">
         <div>
             <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2"><ReceiptIcon className="text-primary" /> Collection Registry</h2>
@@ -306,6 +307,7 @@ export const ReceiptsManager: React.FC<ReceiptsManagerProps> = ({ invoices, logo
               </div>
           </div>
       )}
+      </div>
 
       {selectedReceipt && <Receipt payment={selectedReceipt} invoice={selectedReceipt.invoice} onClose={() => setSelectedReceipt(null)} logo={logo} signature={signature} />}
     </div>
