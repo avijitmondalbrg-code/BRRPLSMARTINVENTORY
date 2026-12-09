@@ -1410,7 +1410,7 @@ service cloud.firestore {
   const isViewLoading = neededForView.some(coll => !loadedCollections[coll]) && !error;
 
   return (
-    <div className="flex h-screen bg-gray-100 overflow-hidden">
+    <div className="flex h-screen bg-gray-100 overflow-hidden print:h-auto print:overflow-visible print:bg-white print:block">
       <aside className="w-64 bg-slate-900 text-white flex flex-col shadow-xl z-10 print:hidden">
         <a 
           href="?view=front-cover"
@@ -1488,7 +1488,7 @@ service cloud.firestore {
           </div>
         </nav>
       </aside>
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-auto print:overflow-visible">
         <header className="bg-white border-b px-8 py-4 flex flex-col md:flex-row gap-4 justify-between items-center print:hidden">
           <div className="flex items-center gap-4">
               <button
