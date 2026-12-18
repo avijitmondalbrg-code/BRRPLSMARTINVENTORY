@@ -1,4 +1,4 @@
-import { ArrowRight, Package, FileText, Users, Briefcase, LayoutDashboard, Wallet, Repeat, FileMinus, FilePlus, Receipt, HardDrive, FileQuestion, ArrowRightLeft, Truck, ShoppingBag, ShieldCheck, ExternalLink, Activity, CalendarDays, CreditCard } from 'lucide-react';
+import { ArrowRight, Package, FileText, Users, Briefcase, LayoutDashboard, Wallet, Repeat, FileMinus, FilePlus, Receipt, HardDrive, FileQuestion, ArrowRightLeft, Truck, ShoppingBag, ShieldCheck, ExternalLink, Activity, CalendarDays, CreditCard, FileSpreadsheet } from 'lucide-react';
 import { ViewState, UserRole } from '../types';
 import { COMPANY_TAGLINE } from '../constants';
 
@@ -24,6 +24,7 @@ export const FrontCover: React.FC<FrontCoverProps> = ({ logo, onNavigate, userRo
     { id: 'credit-note', label: 'Credit Note', icon: FileMinus, color: 'text-red-200', roles: ['admin', 'user'] },
     { id: 'debit-note', label: 'Debit Note', icon: FilePlus, color: 'text-indigo-200', roles: ['admin', 'user'] },
     { id: 'razorpay-payments', label: 'Online Pay', icon: CreditCard, color: 'text-teal-200', roles: ['admin', 'user'] },
+    { id: 'reports', label: 'Reports', icon: FileSpreadsheet, color: 'text-emerald-200', roles: ['admin', 'user'] },
     { id: 'users-admin', label: 'User Admin', icon: ShieldCheck, color: 'text-emerald-100', roles: ['admin'] }
   ];
 
