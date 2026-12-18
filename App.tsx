@@ -22,7 +22,8 @@ import { Purchases } from './components/Purchases';
 import { Login } from './components/Login';
 import { UsersAdmin } from './components/UsersAdmin';
 import { RazorpayPayments } from './components/RazorpayPayments';
-import { LayoutDashboard, Package, FileText, Repeat, Users, FileQuestion, FileMinus, FilePlus, Briefcase, Settings as SettingsIcon, Receipt, Home, LogOut, Wallet, RefreshCw, HardDrive, AlertTriangle, ShieldAlert, CheckCircle2, Clipboard, ArrowRightLeft, Truck, Landmark, ShoppingBag, ShieldCheck, Activity, CalendarDays, ExternalLink, ArrowLeft, CreditCard, Wifi, WifiOff } from 'lucide-react';
+import { Reports } from './components/Reports';
+import { LayoutDashboard, Package, FileText, Repeat, Users, FileQuestion, FileMinus, FilePlus, Briefcase, Settings as SettingsIcon, Receipt, Home, LogOut, Wallet, RefreshCw, HardDrive, AlertTriangle, ShieldAlert, CheckCircle2, Clipboard, ArrowRightLeft, Truck, Landmark, ShoppingBag, ShieldCheck, Activity, CalendarDays, ExternalLink, ArrowLeft, CreditCard, Wifi, WifiOff, FileSpreadsheet } from 'lucide-react';
 
 // Firebase Services
 import { fetchCollection, getDocument, setDocument, updateDocument, deleteDocument } from './services/firebase';
@@ -279,6 +280,7 @@ const App: React.FC = () => {
     'credit-note': ['financialNotes', 'patients', 'vendors', 'invoices', 'serviceInvoices', 'hospitals', 'inventory'],
     'debit-note': ['financialNotes', 'patients', 'vendors', 'invoices', 'serviceInvoices', 'hospitals', 'inventory'],
     'receipts': ['invoices'],
+    'reports': ['invoices', 'inventory'],
     'razorpay-payments': ['patients', 'invoices', 'razorpay_payments'],
     'settings': ['settings'],
     'users-admin': []
@@ -374,19 +376,20 @@ const App: React.FC = () => {
     }
   };
 
-  const refreshData = async (isBackground = false) => {
-    const needed = COLLECTIONS_PER_VIEW[activeView] || [];
+  const refreshData = async (isBackground: boolean | unknown = false) => {
+    const background = isBackground === true;
+    const needed = [...(COLLECTIONS_PER_VIEW[activeView] || [])];
     if (!needed.includes('settings')) {
       needed.push('settings');
     }
     
-    // For manual sync (isBackground is false), refresh everything loaded so far to keep session fresh.
-    // For automatic background sync (isBackground is true), ONLY refresh current active view's required collections.
-    const collectionsToRefresh = isBackground 
+    // For manual sync (background is false), refresh everything loaded so far to keep session fresh.
+    // For automatic background sync (background is true), ONLY refresh current active view's required collections.
+    const collectionsToRefresh = background 
       ? needed 
       : Array.from(new Set([...needed, ...Object.keys(loadedCollections)]));
       
-    await loadCollections(collectionsToRefresh, isBackground);
+    await loadCollections(collectionsToRefresh, background);
   };
 
   // Persist live-sync settings
@@ -396,14 +399,18 @@ const App: React.FC = () => {
     setSyncCountdown(syncInterval);
   }, [isAutoSync, syncInterval]);
 
-  // Handle countdown and background synchronisation
+  // Handle countdown and background synchronisation (pause when offline or tab hidden)
   useEffect(() => {
     if (!isAutoSync) return;
 
     const intervalId = setInterval(() => {
       setSyncCountdown(prev => {
         if (prev <= 1) {
-          refreshData(true);
+          const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+          const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+          if (isOnline && isVisible) {
+            refreshData(true);
+          }
           return syncInterval;
         }
         return prev - 1;
@@ -412,6 +419,15 @@ const App: React.FC = () => {
 
     return () => clearInterval(intervalId);
   }, [isAutoSync, syncInterval, activeView, loadedCollections]);
+
+  // Automatically resync when browser regains connectivity
+  useEffect(() => {
+    const handleOnline = () => {
+      refreshData(true);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [activeView, loadedCollections]);
 
   // Automatically load required collections when changing activeView
   useEffect(() => {
@@ -426,7 +442,7 @@ const App: React.FC = () => {
   }, [activeView, isAuthenticated]);
 
   useEffect(() => {
-    loadCollections(['settings'], false).then(() => {
+    loadCollections(['settings'], true).then(() => {
       setLoading(false);
     });
   }, []);
@@ -1446,6 +1462,7 @@ service cloud.firestore {
             { id: 'credit-note', label: 'Credit Note', icon: FileMinus, roles: ['admin', 'user'] },
             { id: 'debit-note', label: 'Debit Note', icon: FilePlus, roles: ['admin', 'user'] },
             { id: 'receipts', label: 'Receipts', icon: Receipt, roles: ['admin', 'user'] },
+            { id: 'reports', label: 'Reports', icon: FileSpreadsheet, roles: ['admin', 'user'] },
             { id: 'razorpay-payments', label: 'Razorpay Online', icon: CreditCard, roles: ['admin', 'user'] },
             { id: 'users-admin', label: 'User Management', icon: ShieldCheck, roles: ['admin'] },
             { id: 'settings', label: 'Settings', icon: SettingsIcon, roles: ['admin', 'user'] }
@@ -1628,6 +1645,7 @@ service cloud.firestore {
               {activeView === 'credit-note' && <FinancialNotes type="CREDIT" notes={financialNotes} patients={patients} vendors={vendors} invoices={invoices} serviceInvoices={serviceInvoices} hospitals={hospitals} inventory={inventory} onSave={handleAddFinancialNote} onDelete={handleDeleteFinancialNote} logo={companyLogo} signature={companySignature} userRole={userRole!} backHandlerRef={backHandlerRef} />}
               {activeView === 'debit-note' && <FinancialNotes type="DEBIT" notes={financialNotes} patients={patients} vendors={vendors} invoices={invoices} serviceInvoices={serviceInvoices} hospitals={hospitals} inventory={inventory} onSave={handleAddFinancialNote} onDelete={handleDeleteFinancialNote} logo={companyLogo} signature={companySignature} userRole={userRole!} backHandlerRef={backHandlerRef} />}
               {activeView === 'receipts' && <ReceiptsManager invoices={invoices} logo={companyLogo} signature={companySignature} onUpdateInvoice={handleUpdateInvoice} onDeleteReceipt={handleDeleteReceipt} userRole={userRole!} />}
+              {activeView === 'reports' && <Reports invoices={invoices} inventory={inventory} userRole={userRole!} logo={companyLogo} />}
               {activeView === 'razorpay-payments' && <RazorpayPayments patients={patients} invoices={invoices} razorpayPayments={razorpayPayments} onAddRazorpayPayment={(pay) => setRazorpayPayments(prev => [pay, ...prev])} onUpdateInvoice={handleUpdateInvoice} rzpKeyId={rzpKeyId} rzpKeySecret={rzpKeySecret} rzpEnabled={rzpEnabled} userRole={userRole!} logo={companyLogo} signature={companySignature} />}
               {activeView === 'settings' && <Settings currentLogo={companyLogo} currentSignature={companySignature} onSave={handleUpdateSettings} userRole={userRole!} currentRzpKeyId={rzpKeyId} currentRzpKeySecret={rzpKeySecret} currentRzpEnabled={rzpEnabled} onBackup={handleBackupData} onRestore={handleRestoreData} />}
               {activeView === 'users-admin' && <UsersAdmin userRole={userRole!} currentUserId={currentUser?.id || 'admin'} onNavigateBack={() => setActiveView('front-cover')} backHandlerRef={backHandlerRef} />}
