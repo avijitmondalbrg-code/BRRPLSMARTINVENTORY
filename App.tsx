@@ -280,7 +280,7 @@ const App: React.FC = () => {
     'credit-note': ['financialNotes', 'patients', 'vendors', 'invoices', 'serviceInvoices', 'hospitals', 'inventory'],
     'debit-note': ['financialNotes', 'patients', 'vendors', 'invoices', 'serviceInvoices', 'hospitals', 'inventory'],
     'receipts': ['invoices'],
-    'reports': ['invoices', 'inventory'],
+    'reports': ['invoices', 'inventory', 'serviceInvoices', 'hospitals'],
     'razorpay-payments': ['patients', 'invoices', 'razorpay_payments'],
     'settings': ['settings'],
     'users-admin': []
@@ -1645,7 +1645,7 @@ service cloud.firestore {
               {activeView === 'credit-note' && <FinancialNotes type="CREDIT" notes={financialNotes} patients={patients} vendors={vendors} invoices={invoices} serviceInvoices={serviceInvoices} hospitals={hospitals} inventory={inventory} onSave={handleAddFinancialNote} onDelete={handleDeleteFinancialNote} logo={companyLogo} signature={companySignature} userRole={userRole!} backHandlerRef={backHandlerRef} />}
               {activeView === 'debit-note' && <FinancialNotes type="DEBIT" notes={financialNotes} patients={patients} vendors={vendors} invoices={invoices} serviceInvoices={serviceInvoices} hospitals={hospitals} inventory={inventory} onSave={handleAddFinancialNote} onDelete={handleDeleteFinancialNote} logo={companyLogo} signature={companySignature} userRole={userRole!} backHandlerRef={backHandlerRef} />}
               {activeView === 'receipts' && <ReceiptsManager invoices={invoices} logo={companyLogo} signature={companySignature} onUpdateInvoice={handleUpdateInvoice} onDeleteReceipt={handleDeleteReceipt} userRole={userRole!} />}
-              {activeView === 'reports' && <Reports invoices={invoices} inventory={inventory} userRole={userRole!} logo={companyLogo} />}
+              {activeView === 'reports' && <Reports invoices={invoices} serviceInvoices={serviceInvoices} hospitals={hospitals} inventory={inventory} userRole={userRole!} logo={companyLogo} />}
               {activeView === 'razorpay-payments' && <RazorpayPayments patients={patients} invoices={invoices} razorpayPayments={razorpayPayments} onAddRazorpayPayment={(pay) => setRazorpayPayments(prev => [pay, ...prev])} onUpdateInvoice={handleUpdateInvoice} rzpKeyId={rzpKeyId} rzpKeySecret={rzpKeySecret} rzpEnabled={rzpEnabled} userRole={userRole!} logo={companyLogo} signature={companySignature} />}
               {activeView === 'settings' && <Settings currentLogo={companyLogo} currentSignature={companySignature} onSave={handleUpdateSettings} userRole={userRole!} currentRzpKeyId={rzpKeyId} currentRzpKeySecret={rzpKeySecret} currentRzpEnabled={rzpEnabled} onBackup={handleBackupData} onRestore={handleRestoreData} />}
               {activeView === 'users-admin' && <UsersAdmin userRole={userRole!} currentUserId={currentUser?.id || 'admin'} onNavigateBack={() => setActiveView('front-cover')} backHandlerRef={backHandlerRef} />}
