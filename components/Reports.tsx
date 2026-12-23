@@ -33,6 +33,15 @@ type CategoryFilter = 'HEARING_AIDS' | 'ALL';
 type GroupMode = 'PRODUCT' | 'BRAND';
 type HospitalSourceFilter = 'ALL' | 'PATIENT_ONLY' | 'SERVICE_ONLY';
 type HospitalGroupMode = 'PRODUCT_HOSPITAL' | 'HOSPITAL_SUMMARY';
+type DateMode = 'MONTH' | 'RANGE';
+type ColumnGranularity = 'MONTH_DAYS' | 'DAILY_DATES' | 'MONTHLY_BUCKETS';
+
+interface MatrixColumn {
+  key: string;
+  label: string;
+  tooltipLabel: string;
+  isDimmed?: boolean;
+}
 
 interface CellDetailEntry {
   source: 'Patient Bill' | 'Service Bill';
@@ -52,10 +61,10 @@ interface MatrixRow {
   productName: string;
   hospitalName?: string;
   brand: string;
-  dayQty: number[];      // index 1..31
-  dayAmount: number[];   // index 1..31
-  dayTaxable: number[];  // index 1..31
-  dayDetails: CellDetailEntry[][]; // index 1..31
+  colQty: Record<string, number>;
+  colAmount: Record<string, number>;
+  colTaxable: Record<string, number>;
+  colDetails: Record<string, CellDetailEntry[]>;
   totalQty: number;
   totalAmount: number;
   totalTaxable: number;
@@ -88,6 +97,8 @@ const KNOWN_HEARING_AID_BRANDS = new Set([
   'audifon',
 ]);
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 const isHearingAidLineItem = (item: InvoiceItem): boolean => {
   const brandLower = (item.brand || '').trim().toLowerCase();
   const modelLower = (item.model || '').trim().toLowerCase();
@@ -104,27 +115,33 @@ const isHearingAidLineItem = (item: InvoiceItem): boolean => {
   return false;
 };
 
-const parseYearMonthDay = (dateStr?: string): { year: number; month: number; day: number } | null => {
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+const formatISODate = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+const formatDisplayDate = (iso: string) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return iso;
+  return `${match[3]}-${match[2]}-${match[1]}`;
+};
+
+const parseYearMonthDay = (dateStr?: string): { year: number; month: number; day: number; iso: string } | null => {
   if (!dateStr) return null;
   const clean = dateStr.split('T')[0].trim();
   const match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(clean);
   if (match) {
-    return {
-      year: Number(match[1]),
-      month: Number(match[2]),
-      day: Number(match[3]),
-    };
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    return { year, month, day, iso: `${year}-${pad2(month)}-${pad2(day)}` };
   }
   const d = new Date(dateStr);
   if (isNaN(d.getTime())) return null;
-  return {
-    year: d.getFullYear(),
-    month: d.getMonth() + 1,
-    day: d.getDate(),
-  };
+  const year = d.getFullYear();
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
+  return { year, month, day, iso: `${year}-${pad2(month)}-${pad2(day)}` };
 };
-
-const pad2 = (n: number) => String(n).padStart(2, '0');
 
 export const Reports: React.FC<ReportsProps> = ({
   invoices,
@@ -132,10 +149,20 @@ export const Reports: React.FC<ReportsProps> = ({
   hospitals = [],
 }) => {
   const [activeReport, setActiveReport] = useState<ReportTab>('hearing-aid-sales');
+  const [dateMode, setDateMode] = useState<DateMode>('MONTH');
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
     const now = new Date();
     return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}`;
   });
+  const [fromDate, setFromDate] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-01`;
+  });
+  const [toDate, setToDate] = useState<string>(() => {
+    const now = new Date();
+    return formatISODate(now);
+  });
+
   const [metricMode, setMetricMode] = useState<MetricMode>('QTY');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('HEARING_AIDS');
   const [groupMode, setGroupMode] = useState<GroupMode>('PRODUCT');
@@ -151,40 +178,218 @@ export const Reports: React.FC<ReportsProps> = ({
   const [selectedCell, setSelectedCell] = useState<{
     title: string;
     subtitle: string;
-    day: number;
     entries: CellDetailEntry[];
   } | null>(null);
 
-  const { year, month, daysInMonth, periodStartLabel, periodEndLabel, monthTitle } = useMemo(() => {
+  // Derive active range & matrix columns
+  const {
+    rangeStartISO,
+    rangeEndISO,
+    periodStartLabel,
+    periodEndLabel,
+    periodTitle,
+    granularity,
+    matrixColumns,
+    isInvalidRange,
+  } = useMemo(() => {
+    if (dateMode === 'MONTH') {
+      const [yStr, mStr] = selectedMonth.split('-');
+      const y = Number(yStr) || new Date().getFullYear();
+      const m = Number(mStr) || new Date().getMonth() + 1;
+      const totalDays = new Date(y, m, 0).getDate();
+      const startISO = `${y}-${pad2(m)}-01`;
+      const endISO = `${y}-${pad2(m)}-${pad2(totalDays)}`;
+      const monthName = new Date(y, m - 1, 1).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+      const cols: MatrixColumn[] = Array.from({ length: 31 }, (_, i) => {
+        const d = i + 1;
+        return {
+          key: `${y}-${pad2(m)}-${pad2(d)}`,
+          label: String(d),
+          tooltipLabel: `${pad2(d)}-${pad2(m)}-${y}`,
+          isDimmed: d > totalDays,
+        };
+      });
+      return {
+        rangeStartISO: startISO,
+        rangeEndISO: endISO,
+        periodStartLabel: `01-${pad2(m)}-${y}`,
+        periodEndLabel: `${pad2(totalDays)}-${pad2(m)}-${y}`,
+        periodTitle: monthName,
+        granularity: 'MONTH_DAYS' as ColumnGranularity,
+        matrixColumns: cols,
+        isInvalidRange: false,
+      };
+    }
+
+    // RANGE mode
+    const parsedFrom = parseYearMonthDay(fromDate);
+    const parsedTo = parseYearMonthDay(toDate);
+
+    if (!parsedFrom || !parsedTo || parsedFrom.iso > parsedTo.iso) {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = now.getMonth() + 1;
+      const totalDays = new Date(y, m, 0).getDate();
+      const fallbackCols: MatrixColumn[] = Array.from({ length: 31 }, (_, i) => {
+        const d = i + 1;
+        return {
+          key: `${y}-${pad2(m)}-${pad2(d)}`,
+          label: String(d),
+          tooltipLabel: `${pad2(d)}-${pad2(m)}-${y}`,
+          isDimmed: d > totalDays,
+        };
+      });
+      return {
+        rangeStartISO: parsedFrom?.iso || '',
+        rangeEndISO: parsedTo?.iso || '',
+        periodStartLabel: parsedFrom ? formatDisplayDate(parsedFrom.iso) : 'Start',
+        periodEndLabel: parsedTo ? formatDisplayDate(parsedTo.iso) : 'End',
+        periodTitle: 'Custom Range',
+        granularity: 'MONTH_DAYS' as ColumnGranularity,
+        matrixColumns: fallbackCols,
+        isInvalidRange: Boolean(parsedFrom && parsedTo && parsedFrom.iso > parsedTo.iso),
+      };
+    }
+
+    const startDateObj = new Date(parsedFrom.year, parsedFrom.month - 1, parsedFrom.day);
+    const endDateObj = new Date(parsedTo.year, parsedTo.month - 1, parsedTo.day);
+    const diffDays = Math.floor((endDateObj.getTime() - startDateObj.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+    const startLabel = formatDisplayDate(parsedFrom.iso);
+    const endLabel = formatDisplayDate(parsedTo.iso);
+
+    // Same calendar month -> preserve familiar 1..31 spreadsheet layout
+    if (parsedFrom.year === parsedTo.year && parsedFrom.month === parsedTo.month) {
+      const y = parsedFrom.year;
+      const m = parsedFrom.month;
+      const totalDays = new Date(y, m, 0).getDate();
+      const cols: MatrixColumn[] = Array.from({ length: 31 }, (_, i) => {
+        const d = i + 1;
+        return {
+          key: `${y}-${pad2(m)}-${pad2(d)}`,
+          label: String(d),
+          tooltipLabel: `${pad2(d)}-${pad2(m)}-${y}`,
+          isDimmed: d > totalDays || d < parsedFrom.day || d > parsedTo.day,
+        };
+      });
+      return {
+        rangeStartISO: parsedFrom.iso,
+        rangeEndISO: parsedTo.iso,
+        periodStartLabel: startLabel,
+        periodEndLabel: endLabel,
+        periodTitle: `${diffDays} Day${diffDays === 1 ? '' : 's'}`,
+        granularity: 'MONTH_DAYS' as ColumnGranularity,
+        matrixColumns: cols,
+        isInvalidRange: false,
+      };
+    }
+
+    // Multi-month up to 93 days -> exact date columns (DD/MM)
+    if (diffDays <= 93) {
+      const cols: MatrixColumn[] = [];
+      const cur = new Date(startDateObj.getTime());
+      while (cur <= endDateObj) {
+        const iso = formatISODate(cur);
+        cols.push({
+          key: iso,
+          label: `${pad2(cur.getDate())}/${pad2(cur.getMonth() + 1)}`,
+          tooltipLabel: `${pad2(cur.getDate())}-${pad2(cur.getMonth() + 1)}-${cur.getFullYear()}`,
+        });
+        cur.setDate(cur.getDate() + 1);
+      }
+      return {
+        rangeStartISO: parsedFrom.iso,
+        rangeEndISO: parsedTo.iso,
+        periodStartLabel: startLabel,
+        periodEndLabel: endLabel,
+        periodTitle: `${diffDays} Days`,
+        granularity: 'DAILY_DATES' as ColumnGranularity,
+        matrixColumns: cols,
+        isInvalidRange: false,
+      };
+    }
+
+    // Longer than 93 days -> group by Month (MMM YY) so table remains fast & printable
+    const cols: MatrixColumn[] = [];
+    const cur = new Date(parsedFrom.year, parsedFrom.month - 1, 1);
+    const lastMonthStart = new Date(parsedTo.year, parsedTo.month - 1, 1);
+    while (cur <= lastMonthStart) {
+      const y = cur.getFullYear();
+      const m = cur.getMonth() + 1;
+      const key = `${y}-${pad2(m)}`;
+      const shortLabel = `${SHORT_MONTHS[cur.getMonth()]} ${String(y).slice(-2)}`;
+      cols.push({
+        key,
+        label: shortLabel,
+        tooltipLabel: `${SHORT_MONTHS[cur.getMonth()]} ${y}`,
+      });
+      cur.setMonth(cur.getMonth() + 1);
+    }
+
+    return {
+      rangeStartISO: parsedFrom.iso,
+      rangeEndISO: parsedTo.iso,
+      periodStartLabel: startLabel,
+      periodEndLabel: endLabel,
+      periodTitle: `${cols.length} Months`,
+      granularity: 'MONTHLY_BUCKETS' as ColumnGranularity,
+      matrixColumns: cols,
+      isInvalidRange: false,
+    };
+  }, [dateMode, selectedMonth, fromDate, toDate]);
+
+  const getColumnKeyForDate = (parsed: { year: number; month: number; day: number; iso: string }) => {
+    if (granularity === 'MONTHLY_BUCKETS') {
+      return `${parsed.year}-${pad2(parsed.month)}`;
+    }
+    return parsed.iso;
+  };
+
+  const isDateInActivePeriod = (parsed: { iso: string }) => {
+    if (isInvalidRange || !rangeStartISO || !rangeEndISO) return false;
+    return parsed.iso >= rangeStartISO && parsed.iso <= rangeEndISO;
+  };
+
+  const shiftMonth = (delta: number) => {
     const [yStr, mStr] = selectedMonth.split('-');
     const y = Number(yStr) || new Date().getFullYear();
     const m = Number(mStr) || new Date().getMonth() + 1;
-    const totalDays = new Date(y, m, 0).getDate();
-    const monthName = new Date(y, m - 1, 1).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-    return {
-      year: y,
-      month: m,
-      daysInMonth: totalDays,
-      periodStartLabel: `01-${pad2(m)}-${y}`,
-      periodEndLabel: `${pad2(totalDays)}-${pad2(m)}-${y}`,
-      monthTitle: monthName,
-    };
-  }, [selectedMonth]);
-
-  const shiftMonth = (delta: number) => {
-    const d = new Date(year, month - 1 + delta, 1);
+    const d = new Date(y, m - 1 + delta, 1);
     setSelectedMonth(`${d.getFullYear()}-${pad2(d.getMonth() + 1)}`);
+    setDateMode('MONTH');
   };
 
-  const setCurrentMonth = () => {
+  const applyPreset = (preset: 'THIS_MONTH' | 'LAST_MONTH' | 'LAST_7' | 'LAST_30' | 'THIS_FY') => {
     const now = new Date();
-    setSelectedMonth(`${now.getFullYear()}-${pad2(now.getMonth() + 1)}`);
-  };
-
-  const setLastMonth = () => {
-    const now = new Date();
-    const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    setSelectedMonth(`${d.getFullYear()}-${pad2(d.getMonth() + 1)}`);
+    if (preset === 'THIS_MONTH') {
+      setSelectedMonth(`${now.getFullYear()}-${pad2(now.getMonth() + 1)}`);
+      setFromDate(`${now.getFullYear()}-${pad2(now.getMonth() + 1)}-01`);
+      setToDate(formatISODate(now));
+      setDateMode('MONTH');
+    } else if (preset === 'LAST_MONTH') {
+      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const end = new Date(now.getFullYear(), now.getMonth(), 0);
+      setSelectedMonth(`${start.getFullYear()}-${pad2(start.getMonth() + 1)}`);
+      setFromDate(formatISODate(start));
+      setToDate(formatISODate(end));
+      setDateMode('MONTH');
+    } else if (preset === 'LAST_7') {
+      const start = new Date(now);
+      start.setDate(start.getDate() - 6);
+      setFromDate(formatISODate(start));
+      setToDate(formatISODate(now));
+      setDateMode('RANGE');
+    } else if (preset === 'LAST_30') {
+      const start = new Date(now);
+      start.setDate(start.getDate() - 29);
+      setFromDate(formatISODate(start));
+      setToDate(formatISODate(now));
+      setDateMode('RANGE');
+    } else if (preset === 'THIS_FY') {
+      const fyStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+      setFromDate(`${fyStartYear}-04-01`);
+      setToDate(formatISODate(now));
+      setDateMode('RANGE');
+    }
   };
 
   const resolvePatientInvoiceHospital = (inv: Invoice): { name: string; isDirect: boolean } => {
@@ -202,6 +407,20 @@ export const Reports: React.FC<ReportsProps> = ({
     return { name: 'Direct / Clinic', isDirect: true };
   };
 
+  const createEmptyRow = (key: string, productName: string, brand: string, hospitalName?: string): MatrixRow => ({
+    key,
+    productName,
+    hospitalName,
+    brand,
+    colQty: {},
+    colAmount: {},
+    colTaxable: {},
+    colDetails: {},
+    totalQty: 0,
+    totalAmount: 0,
+    totalTaxable: 0,
+  });
+
   // Report 1: Hearing Aid Sales Matrix
   const { haRows, availableBrands } = useMemo(() => {
     const productMap = new Map<string, MatrixRow>();
@@ -210,10 +429,8 @@ export const Reports: React.FC<ReportsProps> = ({
     (invoices || []).forEach(inv => {
       if (!inv || inv.status === 'Cancelled') return;
       const parsed = parseYearMonthDay(inv.date);
-      if (!parsed || parsed.year !== year || parsed.month !== month) return;
-      const day = parsed.day;
-      if (day < 1 || day > 31) return;
-
+      if (!parsed || !isDateInActivePeriod(parsed)) return;
+      const colKey = getColumnKeyForDate(parsed);
       const resolvedHosp = resolvePatientInvoiceHospital(inv);
 
       (inv.items || []).forEach(item => {
@@ -245,29 +462,19 @@ export const Reports: React.FC<ReportsProps> = ({
 
         let row = productMap.get(key);
         if (!row) {
-          row = {
-            key,
-            productName: displayName,
-            brand: rawBrand,
-            dayQty: Array(32).fill(0),
-            dayAmount: Array(32).fill(0),
-            dayTaxable: Array(32).fill(0),
-            dayDetails: Array.from({ length: 32 }, () => []),
-            totalQty: 0,
-            totalAmount: 0,
-            totalTaxable: 0,
-          };
+          row = createEmptyRow(key, displayName, rawBrand);
           productMap.set(key, row);
         }
 
-        row.dayQty[day] += qty;
-        row.dayAmount[day] += totalAmt;
-        row.dayTaxable[day] += taxableAmt;
+        row.colQty[colKey] = (row.colQty[colKey] || 0) + qty;
+        row.colAmount[colKey] = (row.colAmount[colKey] || 0) + totalAmt;
+        row.colTaxable[colKey] = (row.colTaxable[colKey] || 0) + taxableAmt;
         row.totalQty += qty;
         row.totalAmount += totalAmt;
         row.totalTaxable += taxableAmt;
 
-        row.dayDetails[day].push({
+        if (!row.colDetails[colKey]) row.colDetails[colKey] = [];
+        row.colDetails[colKey].push({
           source: 'Patient Bill',
           invoiceId: inv.id,
           date: inv.date,
@@ -290,9 +497,9 @@ export const Reports: React.FC<ReportsProps> = ({
       haRows: sortedRows,
       availableBrands: Array.from(brandSet).sort((a, b) => a.localeCompare(b)),
     };
-  }, [invoices, hospitals, year, month, categoryFilter, groupMode, brandFilter, searchTerm, activeReport]);
+  }, [invoices, hospitals, rangeStartISO, rangeEndISO, granularity, isInvalidRange, categoryFilter, groupMode, brandFilter, searchTerm, activeReport]);
 
-  // Report 2: Hospital Sales Matrix (Product Name + Hospital Name + Days 1..31)
+  // Report 2: Hospital Sales Matrix
   const { hospRows, availableHospitals } = useMemo(() => {
     const rowMap = new Map<string, MatrixRow>();
     const hospitalSet = new Set<string>(HOSPITAL_OPTIONS);
@@ -304,7 +511,7 @@ export const Reports: React.FC<ReportsProps> = ({
       source: 'Patient Bill' | 'Service Bill';
       invoiceId: string;
       date: string;
-      day: number;
+      colKey: string;
       partyName: string;
       hospitalName: string;
       productName: string;
@@ -339,30 +546,19 @@ export const Reports: React.FC<ReportsProps> = ({
       const key = `${prodClean.toLowerCase()}|||${hospClean.toLowerCase()}`;
       let row = rowMap.get(key);
       if (!row) {
-        row = {
-          key,
-          productName: prodClean,
-          hospitalName: hospClean,
-          brand: params.brand,
-          dayQty: Array(32).fill(0),
-          dayAmount: Array(32).fill(0),
-          dayTaxable: Array(32).fill(0),
-          dayDetails: Array.from({ length: 32 }, () => []),
-          totalQty: 0,
-          totalAmount: 0,
-          totalTaxable: 0,
-        };
+        row = createEmptyRow(key, prodClean, params.brand, hospClean);
         rowMap.set(key, row);
       }
 
-      row.dayQty[params.day] += params.qty;
-      row.dayAmount[params.day] += params.totalAmount;
-      row.dayTaxable[params.day] += params.taxableValue;
+      row.colQty[params.colKey] = (row.colQty[params.colKey] || 0) + params.qty;
+      row.colAmount[params.colKey] = (row.colAmount[params.colKey] || 0) + params.totalAmount;
+      row.colTaxable[params.colKey] = (row.colTaxable[params.colKey] || 0) + params.taxableValue;
       row.totalQty += params.qty;
       row.totalAmount += params.totalAmount;
       row.totalTaxable += params.taxableValue;
 
-      row.dayDetails[params.day].push({
+      if (!row.colDetails[params.colKey]) row.colDetails[params.colKey] = [];
+      row.colDetails[params.colKey].push({
         source: params.source,
         invoiceId: params.invoiceId,
         date: params.date,
@@ -381,9 +577,8 @@ export const Reports: React.FC<ReportsProps> = ({
       (invoices || []).forEach(inv => {
         if (!inv || inv.status === 'Cancelled') return;
         const parsed = parseYearMonthDay(inv.date);
-        if (!parsed || parsed.year !== year || parsed.month !== month) return;
-        const day = parsed.day;
-        if (day < 1 || day > 31) return;
+        if (!parsed || !isDateInActivePeriod(parsed)) return;
+        const colKey = getColumnKeyForDate(parsed);
 
         const resolvedHosp = resolvePatientInvoiceHospital(inv);
         if (onlyTaggedHospitals && resolvedHosp.isDirect) return;
@@ -398,7 +593,7 @@ export const Reports: React.FC<ReportsProps> = ({
             source: 'Patient Bill',
             invoiceId: inv.id,
             date: inv.date,
-            day,
+            colKey,
             partyName: inv.patientName,
             hospitalName: resolvedHosp.name,
             productName: prodName,
@@ -412,14 +607,13 @@ export const Reports: React.FC<ReportsProps> = ({
       });
     }
 
-    // 2. Service Billing Invoices (B2B Hospital Billing)
+    // 2. Service Billing Invoices
     if (hospitalSource === 'ALL' || hospitalSource === 'SERVICE_ONLY') {
       (serviceInvoices || []).forEach(sinv => {
         if (!sinv) return;
         const parsed = parseYearMonthDay(sinv.date);
-        if (!parsed || parsed.year !== year || parsed.month !== month) return;
-        const day = parsed.day;
-        if (day < 1 || day > 31) return;
+        if (!parsed || !isDateInActivePeriod(parsed)) return;
+        const colKey = getColumnKeyForDate(parsed);
 
         const hospName =
           (sinv.hospitalName || '').trim() ||
@@ -435,7 +629,7 @@ export const Reports: React.FC<ReportsProps> = ({
             source: 'Service Bill',
             invoiceId: sinv.id,
             date: sinv.date,
-            day,
+            colKey,
             partyName: hospName,
             hospitalName: hospName,
             productName: (line.description || '').trim() || 'Hospital Service',
@@ -463,8 +657,10 @@ export const Reports: React.FC<ReportsProps> = ({
     invoices,
     serviceInvoices,
     hospitals,
-    year,
-    month,
+    rangeStartISO,
+    rangeEndISO,
+    granularity,
+    isInvalidRange,
     hospitalFilter,
     hospitalSource,
     hospitalGroupMode,
@@ -476,20 +672,20 @@ export const Reports: React.FC<ReportsProps> = ({
   const rows = activeReport === 'hearing-aid-sales' ? haRows : hospRows;
 
   const totals = useMemo(() => {
-    const colQty = Array(32).fill(0);
-    const colAmount = Array(32).fill(0);
-    const colTaxable = Array(32).fill(0);
+    const colQty: Record<string, number> = {};
+    const colAmount: Record<string, number> = {};
+    const colTaxable: Record<string, number> = {};
     let grandQty = 0;
     let grandAmount = 0;
     let grandTaxable = 0;
     let topEntry: { name: string; qty: number; amount: number } | null = null;
 
     rows.forEach(r => {
-      for (let d = 1; d <= 31; d++) {
-        colQty[d] += r.dayQty[d];
-        colAmount[d] += r.dayAmount[d];
-        colTaxable[d] += r.dayTaxable[d];
-      }
+      matrixColumns.forEach(col => {
+        colQty[col.key] = (colQty[col.key] || 0) + (r.colQty[col.key] || 0);
+        colAmount[col.key] = (colAmount[col.key] || 0) + (r.colAmount[col.key] || 0);
+        colTaxable[col.key] = (colTaxable[col.key] || 0) + (r.colTaxable[col.key] || 0);
+      });
       grandQty += r.totalQty;
       grandAmount += r.totalAmount;
       grandTaxable += r.totalTaxable;
@@ -504,12 +700,12 @@ export const Reports: React.FC<ReportsProps> = ({
     });
 
     return { colQty, colAmount, colTaxable, grandQty, grandAmount, grandTaxable, topEntry };
-  }, [rows, metricMode]);
+  }, [rows, matrixColumns, metricMode]);
 
-  const getCellValue = (row: MatrixRow, day: number) => {
-    if (metricMode === 'QTY') return row.dayQty[day];
-    if (metricMode === 'TAXABLE') return row.dayTaxable[day];
-    return row.dayAmount[day];
+  const getCellValue = (row: MatrixRow, colKey: string) => {
+    if (metricMode === 'QTY') return row.colQty[colKey] || 0;
+    if (metricMode === 'TAXABLE') return row.colTaxable[colKey] || 0;
+    return row.colAmount[colKey] || 0;
   };
 
   const getRowTotal = (row: MatrixRow) => {
@@ -518,10 +714,10 @@ export const Reports: React.FC<ReportsProps> = ({
     return row.totalAmount;
   };
 
-  const getColTotal = (day: number) => {
-    if (metricMode === 'QTY') return totals.colQty[day];
-    if (metricMode === 'TAXABLE') return totals.colTaxable[day];
-    return totals.colAmount[day];
+  const getColTotal = (colKey: string) => {
+    if (metricMode === 'QTY') return totals.colQty[colKey] || 0;
+    if (metricMode === 'TAXABLE') return totals.colTaxable[colKey] || 0;
+    return totals.colAmount[colKey] || 0;
   };
 
   const getGrandTotal = () => {
@@ -542,9 +738,9 @@ export const Reports: React.FC<ReportsProps> = ({
   };
 
   const isHospitalTab = activeReport === 'hospital-sales';
+  const filePeriodSlug = dateMode === 'MONTH' ? selectedMonth : `${rangeStartISO || 'start'}_to_${rangeEndISO || 'end'}`;
 
   const exportToExcel = () => {
-    const days = Array.from({ length: 31 }, (_, i) => i + 1);
     const metricLabel =
       metricMode === 'QTY'
         ? 'Units (Qty)'
@@ -558,7 +754,7 @@ export const Reports: React.FC<ReportsProps> = ({
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
 
-    const totalColSpan = isHospitalTab ? 35 : 34;
+    const totalColSpan = (isHospitalTab ? 3 : 2) + matrixColumns.length + 1;
 
     const bodyRowsHtml =
       rows.length > 0
@@ -573,9 +769,9 @@ export const Reports: React.FC<ReportsProps> = ({
                 ? `<td style="border:1px solid #000;text-align:left;padding:4px;font-weight:bold;">${escapeHtml(r.hospitalName || '')}</td>`
                 : ''
             }
-            ${days
-              .map(d => {
-                const v = getCellValue(r, d);
+            ${matrixColumns
+              .map(col => {
+                const v = getCellValue(r, col.key);
                 return `<td style="border:1px solid #000;text-align:right;padding:4px;">${v > 0 ? formatExportNumeric(v) : ''}</td>`;
               })
               .join('')}
@@ -604,14 +800,14 @@ export const Reports: React.FC<ReportsProps> = ({
                     ? `<th rowspan="2" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;vertical-align:middle;min-width:180px;">Hospital Name</th>`
                     : ''
                 }
-                <th colspan="31" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;font-size:13pt;">Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}</th>
+                <th colspan="${matrixColumns.length}" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;font-size:13pt;">Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}</th>
                 <th rowspan="2" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;vertical-align:middle;">Total</th>
               </tr>
               <tr>
-                ${days
+                ${matrixColumns
                   .map(
-                    d =>
-                      `<th style="border:1px solid #000;background:#d9e1f2;padding:4px;text-align:center;min-width:34px;">${d}</th>`
+                    col =>
+                      `<th style="border:1px solid #000;background:#d9e1f2;padding:4px;text-align:center;min-width:38px;">${escapeHtml(col.label)}</th>`
                   )
                   .join('')}
               </tr>
@@ -628,10 +824,10 @@ export const Reports: React.FC<ReportsProps> = ({
                     ? `<td style="border:1px solid #000;background:#ffff00;padding:5px;font-weight:bold;"></td>`
                     : ''
                 }
-                ${days
+                ${matrixColumns
                   .map(
-                    d =>
-                      `<td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${formatExportNumeric(getColTotal(d))}</td>`
+                    col =>
+                      `<td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${formatExportNumeric(getColTotal(col.key))}</td>`
                   )
                   .join('')}
                 <td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${formatExportNumeric(getGrandTotal())}</td>
@@ -646,7 +842,7 @@ export const Reports: React.FC<ReportsProps> = ({
     const link = document.createElement('a');
     link.href = url;
     const prefix = isHospitalTab ? 'Hospital_Sales_Report' : 'Hearing_Aid_Sales_Report';
-    link.download = `${prefix}_${selectedMonth}_${metricMode.toLowerCase()}.xls`;
+    link.download = `${prefix}_${filePeriodSlug}_${metricMode.toLowerCase()}.xls`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -655,14 +851,13 @@ export const Reports: React.FC<ReportsProps> = ({
 
   const exportToCSV = () => {
     const escapeCSV = (val: string | number) => `"${String(val ?? '').replace(/"/g, '""')}"`;
-    const days = Array.from({ length: 31 }, (_, i) => i + 1);
     const titleRow = isHospitalTab
-      ? ['', '', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...days.map(() => ''), '']
-      : ['', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...days.map(() => ''), ''];
+      ? ['', '', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), '']
+      : ['', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), ''];
 
     const headerRow = isHospitalTab
-      ? ['Sl No', 'Product Name', 'Hospital Name', ...days.map(String), 'Total']
-      : ['Sl No', 'Product Name', ...days.map(String), 'Total'];
+      ? ['Sl No', 'Product Name', 'Hospital Name', ...matrixColumns.map(c => c.label), 'Total']
+      : ['Sl No', 'Product Name', ...matrixColumns.map(c => c.label), 'Total'];
 
     const dataRows = rows.map((r, idx) =>
       isHospitalTab
@@ -670,8 +865,8 @@ export const Reports: React.FC<ReportsProps> = ({
             idx + 1,
             escapeCSV(r.productName),
             escapeCSV(r.hospitalName || ''),
-            ...days.map(d => {
-              const v = getCellValue(r, d);
+            ...matrixColumns.map(col => {
+              const v = getCellValue(r, col.key);
               return v > 0 ? formatExportNumeric(v) : '';
             }),
             formatExportNumeric(getRowTotal(r)),
@@ -679,8 +874,8 @@ export const Reports: React.FC<ReportsProps> = ({
         : [
             idx + 1,
             escapeCSV(r.productName),
-            ...days.map(d => {
-              const v = getCellValue(r, d);
+            ...matrixColumns.map(col => {
+              const v = getCellValue(r, col.key);
               return v > 0 ? formatExportNumeric(v) : '';
             }),
             formatExportNumeric(getRowTotal(r)),
@@ -688,8 +883,8 @@ export const Reports: React.FC<ReportsProps> = ({
     );
 
     const totalRow = isHospitalTab
-      ? ['', escapeCSV('Total'), '', ...days.map(d => formatExportNumeric(getColTotal(d))), formatExportNumeric(getGrandTotal())]
-      : ['', escapeCSV('Total'), ...days.map(d => formatExportNumeric(getColTotal(d))), formatExportNumeric(getGrandTotal())];
+      ? ['', escapeCSV('Total'), '', ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal())]
+      : ['', escapeCSV('Total'), ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal())];
 
     const csv = '\uFEFF' + [titleRow, headerRow, ...dataRows, totalRow].map(r => r.join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -697,14 +892,12 @@ export const Reports: React.FC<ReportsProps> = ({
     const link = document.createElement('a');
     link.href = url;
     const prefix = isHospitalTab ? 'Hospital_Sales_Report' : 'Hearing_Aid_Sales_Report';
-    link.download = `${prefix}_${selectedMonth}_${metricMode.toLowerCase()}.csv`;
+    link.download = `${prefix}_${filePeriodSlug}_${metricMode.toLowerCase()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
-
-  const dayColumns = Array.from({ length: 31 }, (_, i) => i + 1);
 
   return (
     <div className="space-y-6">
@@ -786,38 +979,87 @@ export const Reports: React.FC<ReportsProps> = ({
 
       {/* Filter & Controls Toolbar */}
       <div className="bg-white p-4 rounded-xl shadow-sm border space-y-3 print:hidden">
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-          {/* Month Selector */}
-          <div className="md:col-span-4 flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200">
-            <Calendar size={16} className="text-[#3159a6] shrink-0" />
-            <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">Month:</span>
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Date Selection Mode Toggle */}
+          <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xl shrink-0">
             <button
               type="button"
-              onClick={() => shiftMonth(-1)}
-              className="p-1 rounded hover:bg-gray-200 text-gray-600"
-              title="Previous Month"
+              onClick={() => setDateMode('MONTH')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition ${
+                dateMode === 'MONTH'
+                  ? 'bg-[#3159a6] text-white shadow-sm'
+                  : 'text-gray-600 hover:bg-white'
+              }`}
             >
-              <ChevronLeft size={15} />
+              Month
             </button>
-            <input
-              type="month"
-              value={selectedMonth}
-              onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
-              className="bg-transparent text-xs font-black text-gray-800 outline-none flex-1 min-w-0 cursor-pointer"
-              aria-label="Select Report Month"
-            />
             <button
               type="button"
-              onClick={() => shiftMonth(1)}
-              className="p-1 rounded hover:bg-gray-200 text-gray-600"
-              title="Next Month"
+              onClick={() => setDateMode('RANGE')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition ${
+                dateMode === 'RANGE'
+                  ? 'bg-[#3159a6] text-white shadow-sm'
+                  : 'text-gray-600 hover:bg-white'
+              }`}
             >
-              <ChevronRight size={15} />
+              Date Range
             </button>
           </div>
 
+          {/* Month OR Date Range Selector */}
+          {dateMode === 'MONTH' ? (
+            <div className="flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200 flex-1 min-w-[230px]">
+              <Calendar size={16} className="text-[#3159a6] shrink-0" />
+              <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">Month:</span>
+              <button
+                type="button"
+                onClick={() => shiftMonth(-1)}
+                className="p-1 rounded hover:bg-gray-200 text-gray-600"
+                title="Previous Month"
+              >
+                <ChevronLeft size={15} />
+              </button>
+              <input
+                type="month"
+                value={selectedMonth}
+                onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
+                className="bg-transparent text-xs font-black text-gray-800 outline-none flex-1 min-w-0 cursor-pointer"
+                aria-label="Select Report Month"
+              />
+              <button
+                type="button"
+                onClick={() => shiftMonth(1)}
+                className="p-1 rounded hover:bg-gray-200 text-gray-600"
+                title="Next Month"
+              >
+                <ChevronRight size={15} />
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200 flex-1 min-w-[280px]">
+              <Calendar size={16} className="text-[#3159a6] shrink-0" />
+              <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">From:</span>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => setFromDate(e.target.value)}
+                className="bg-transparent text-xs font-black text-gray-800 outline-none cursor-pointer"
+                aria-label="From Date"
+              />
+              <span className="text-gray-300 font-bold">&rarr;</span>
+              <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">To:</span>
+              <input
+                type="date"
+                value={toDate}
+                onChange={(e) => setToDate(e.target.value)}
+                className="bg-transparent text-xs font-black text-gray-800 outline-none cursor-pointer"
+                aria-label="To Date"
+              />
+            </div>
+          )}
+
           {/* Search */}
-          <div className="md:col-span-4 relative">
+          <div className="relative flex-1 min-w-[200px]">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
             <input
               type="text"
@@ -839,7 +1081,7 @@ export const Reports: React.FC<ReportsProps> = ({
 
           {/* Brand or Hospital Filter */}
           {activeReport === 'hearing-aid-sales' ? (
-            <div className="md:col-span-4 flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200">
+            <div className="flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200 min-w-[180px]">
               <Layers size={15} className="text-gray-400 shrink-0" />
               <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">Brand:</span>
               <select
@@ -854,7 +1096,7 @@ export const Reports: React.FC<ReportsProps> = ({
               </select>
             </div>
           ) : (
-            <div className="md:col-span-4 flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200">
+            <div className="flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-xl border border-gray-200 min-w-[200px]">
               <Building2 size={15} className="text-gray-400 shrink-0" />
               <span className="text-[10px] font-black uppercase text-gray-400 tracking-widest shrink-0">Hospital:</span>
               <select
@@ -870,6 +1112,12 @@ export const Reports: React.FC<ReportsProps> = ({
             </div>
           )}
         </div>
+
+        {isInvalidRange && (
+          <div className="text-xs font-bold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+            From Date অবশ্যই To Date-এর সমান বা আগে হতে হবে।
+          </div>
+        )}
 
         {/* Toggle Pills Row */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
@@ -899,7 +1147,6 @@ export const Reports: React.FC<ReportsProps> = ({
 
             {activeReport === 'hearing-aid-sales' ? (
               <>
-                {/* Grouping Toggle */}
                 <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg">
                   <span className="text-[10px] font-black uppercase text-gray-500 px-2">Group By:</span>
                   {[
@@ -921,7 +1168,6 @@ export const Reports: React.FC<ReportsProps> = ({
                   ))}
                 </div>
 
-                {/* Category Filter */}
                 <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg">
                   {[
                     { id: 'HEARING_AIDS' as CategoryFilter, label: 'Hearing Aids Only' },
@@ -944,7 +1190,6 @@ export const Reports: React.FC<ReportsProps> = ({
               </>
             ) : (
               <>
-                {/* Hospital Billing Source Toggle */}
                 <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg">
                   <span className="text-[10px] font-black uppercase text-gray-500 px-2">Source:</span>
                   {[
@@ -967,7 +1212,6 @@ export const Reports: React.FC<ReportsProps> = ({
                   ))}
                 </div>
 
-                {/* Hospital Grouping */}
                 <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-lg">
                   {[
                     { id: 'PRODUCT_HOSPITAL' as HospitalGroupMode, label: 'Product + Hospital' },
@@ -988,7 +1232,6 @@ export const Reports: React.FC<ReportsProps> = ({
                   ))}
                 </div>
 
-                {/* Exclude Direct/Clinic toggle */}
                 <button
                   type="button"
                   onClick={() => setOnlyTaggedHospitals(prev => !prev)}
@@ -1004,21 +1247,12 @@ export const Reports: React.FC<ReportsProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={setCurrentMonth}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition"
-            >
-              This Month
-            </button>
-            <button
-              type="button"
-              onClick={setLastMonth}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition"
-            >
-              Last Month
-            </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button type="button" onClick={() => applyPreset('LAST_7')} className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition">Last 7 Days</button>
+            <button type="button" onClick={() => applyPreset('LAST_30')} className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition">Last 30 Days</button>
+            <button type="button" onClick={() => applyPreset('THIS_MONTH')} className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition">This Month</button>
+            <button type="button" onClick={() => applyPreset('LAST_MONTH')} className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition">Last Month</button>
+            <button type="button" onClick={() => applyPreset('THIS_FY')} className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-gray-100 text-gray-600 hover:bg-gray-200 transition">This FY</button>
           </div>
         </div>
       </div>
@@ -1027,7 +1261,7 @@ export const Reports: React.FC<ReportsProps> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 print:hidden">
         <div className="bg-white p-4 rounded-xl border shadow-sm">
           <p className="text-[10px] font-black uppercase tracking-widest text-gray-400">Report Period</p>
-          <p className="text-base font-black text-slate-800 mt-1">{monthTitle}</p>
+          <p className="text-base font-black text-slate-800 mt-1">{periodTitle}</p>
           <p className="text-[11px] font-semibold text-gray-400 mt-0.5">{periodStartLabel} to {periodEndLabel}</p>
         </div>
 
@@ -1059,7 +1293,7 @@ export const Reports: React.FC<ReportsProps> = ({
           <p className="text-[11px] font-semibold text-gray-400 mt-0.5">
             {totals.topEntry
               ? `${totals.topEntry.qty} units • ₹${Math.round(totals.topEntry.amount).toLocaleString('en-IN')}`
-              : 'Select another month'}
+              : 'Select another period'}
           </p>
         </div>
       </div>
@@ -1067,11 +1301,20 @@ export const Reports: React.FC<ReportsProps> = ({
       {/* Spreadsheet-style Matrix Report Table */}
       <div className="bg-white rounded-xl shadow-sm border border-slate-300 overflow-hidden print:border-black print:rounded-none print:shadow-none">
         <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-semibold print:hidden">
-          <span>
-            {isHospitalTab ? 'Hospital Sales Matrix' : 'Hearing Aid Sales Matrix'} • Showing:{' '}
-            <strong className="text-slate-700">
-              {metricMode === 'QTY' ? 'Quantity (Units Sold)' : metricMode === 'TAXABLE' ? 'Taxable Sales Value (₹)' : 'Total Sales Value (₹)'}
-            </strong>
+          <span className="flex flex-wrap items-center gap-2">
+            <span>
+              {isHospitalTab ? 'Hospital Sales Matrix' : 'Hearing Aid Sales Matrix'} • Showing:{' '}
+              <strong className="text-slate-700">
+                {metricMode === 'QTY' ? 'Quantity (Units Sold)' : metricMode === 'TAXABLE' ? 'Taxable Sales Value (₹)' : 'Total Sales Value (₹)'}
+              </strong>
+            </span>
+            <span className="px-2 py-0.5 rounded bg-blue-50 text-[#3159a6] border border-blue-200 text-[10px] font-bold">
+              {granularity === 'MONTH_DAYS'
+                ? 'Day View (1–31)'
+                : granularity === 'DAILY_DATES'
+                ? `Daily Dates (${matrixColumns.length} cols)`
+                : `Month-wise (${matrixColumns.length} months)`}
+            </span>
           </span>
           <span>Click any non-zero cell to view Invoice &amp; Breakdown details</span>
         </div>
@@ -1103,7 +1346,7 @@ export const Reports: React.FC<ReportsProps> = ({
                   </th>
                 )}
                 <th
-                  colSpan={31}
+                  colSpan={matrixColumns.length}
                   className="bg-[#d9e1f2] border border-slate-400 px-4 py-2 text-center font-bold text-sm text-slate-900 tracking-wide"
                 >
                   Sales Report for the period of {periodStartLabel} to {periodEndLabel}
@@ -1116,29 +1359,29 @@ export const Reports: React.FC<ReportsProps> = ({
                 </th>
               </tr>
               <tr>
-                {dayColumns.map(day => {
-                  const isBeyondMonth = day > daysInMonth;
-                  return (
-                    <th
-                      key={day}
-                      className={`border border-slate-400 px-1.5 py-1.5 text-center font-bold min-w-[36px] ${
-                        isBeyondMonth
-                          ? 'bg-[#cfd7ea] text-slate-400'
-                          : 'bg-[#d9e1f2] text-slate-900'
-                      }`}
-                    >
-                      {day}
-                    </th>
-                  );
-                })}
+                {matrixColumns.map(col => (
+                  <th
+                    key={col.key}
+                    title={col.tooltipLabel}
+                    className={`border border-slate-400 px-1.5 py-1.5 text-center font-bold whitespace-nowrap ${
+                      granularity === 'MONTH_DAYS' ? 'min-w-[36px]' : 'min-w-[54px]'
+                    } ${
+                      col.isDimmed
+                        ? 'bg-[#cfd7ea] text-slate-400'
+                        : 'bg-[#d9e1f2] text-slate-900'
+                    }`}
+                  >
+                    {col.label}
+                  </th>
+                ))}
               </tr>
             </thead>
 
             <tbody>
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={isHospitalTab ? 35 : 34} className="border border-slate-300 py-14 px-6 text-center text-slate-400 italic text-sm">
-                    No {isHospitalTab ? 'Hospital' : categoryFilter === 'HEARING_AIDS' ? 'Hearing Aid' : 'Product'} sales found for {monthTitle}.
+                  <td colSpan={(isHospitalTab ? 3 : 2) + matrixColumns.length + 1} className="border border-slate-300 py-14 px-6 text-center text-slate-400 italic text-sm">
+                    No {isHospitalTab ? 'Hospital' : categoryFilter === 'HEARING_AIDS' ? 'Hearing Aid' : 'Product'} sales found for {periodStartLabel} to {periodEndLabel}.
                   </td>
                 </tr>
               ) : (
@@ -1163,33 +1406,31 @@ export const Reports: React.FC<ReportsProps> = ({
                         {row.hospitalName}
                       </td>
                     )}
-                    {dayColumns.map(day => {
-                      const val = getCellValue(row, day);
-                      const isBeyondMonth = day > daysInMonth;
+                    {matrixColumns.map(col => {
+                      const val = getCellValue(row, col.key);
                       const hasValue = val > 0;
-                      const details = row.dayDetails[day];
+                      const details = row.colDetails[col.key] || [];
                       return (
                         <td
-                          key={day}
+                          key={col.key}
                           onClick={() => {
                             if (hasValue && details.length > 0) {
                               setSelectedCell({
                                 title: row.productName,
                                 subtitle: row.hospitalName
-                                  ? `${row.hospitalName} • ${pad2(day)}-${pad2(month)}-${year}`
-                                  : `Sales Breakdown for ${pad2(day)}-${pad2(month)}-${year}`,
-                                day,
+                                  ? `${row.hospitalName} • ${col.tooltipLabel}`
+                                  : `Sales Breakdown for ${col.tooltipLabel}`,
                                 entries: details,
                               });
                             }
                           }}
                           title={
                             hasValue
-                              ? `${row.productName}${row.hospitalName ? ` (${row.hospitalName})` : ''} on ${pad2(day)}-${pad2(month)}-${year}: ${row.dayQty[day]} unit(s), ₹${Math.round(row.dayAmount[day]).toLocaleString('en-IN')} (Click for details)`
+                              ? `${row.productName}${row.hospitalName ? ` (${row.hospitalName})` : ''} • ${col.tooltipLabel}: ${row.colQty[col.key] || 0} unit(s), ₹${Math.round(row.colAmount[col.key] || 0).toLocaleString('en-IN')} (Click for details)`
                               : undefined
                           }
                           className={`border border-slate-300 px-1.5 py-1.5 text-right tabular-nums ${
-                            isBeyondMonth ? 'bg-slate-50/70' : ''
+                            col.isDimmed ? 'bg-slate-50/70' : ''
                           } ${
                             hasValue
                               ? 'font-bold text-[#3159a6] bg-blue-50/30 hover:bg-blue-100/70 cursor-pointer'
@@ -1221,11 +1462,11 @@ export const Reports: React.FC<ReportsProps> = ({
                 {isHospitalTab && (
                   <td className="sticky left-[248px] z-10 bg-[#ffff00] border border-slate-400 px-3 py-2 text-left font-black shadow-[2px_0_4px_-2px_rgba(0,0,0,0.12)]"></td>
                 )}
-                {dayColumns.map(day => {
-                  const colTotal = getColTotal(day);
+                {matrixColumns.map(col => {
+                  const colTotal = getColTotal(col.key);
                   return (
                     <td
-                      key={day}
+                      key={col.key}
                       className="bg-[#ffff00] border border-slate-400 px-1.5 py-2 text-right font-bold tabular-nums"
                     >
                       {formatMetricValue(colTotal, true)}
@@ -1265,6 +1506,7 @@ export const Reports: React.FC<ReportsProps> = ({
                   <tr className="bg-slate-50 text-slate-500 uppercase text-[10px] font-black border-b">
                     <th className="p-3">Source</th>
                     <th className="p-3">Invoice No</th>
+                    <th className="p-3">Date</th>
                     <th className="p-3">Patient / Party</th>
                     <th className="p-3">Hospital</th>
                     <th className="p-3">Item / Serial</th>
@@ -1278,7 +1520,7 @@ export const Reports: React.FC<ReportsProps> = ({
                     <tr key={`${entry.invoiceId}-${idx}`} className="hover:bg-slate-50">
                       <td className="p-3">
                         <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
                             entry.source === 'Service Bill'
                               ? 'bg-purple-50 text-purple-700'
                               : 'bg-blue-50 text-blue-700'
@@ -1287,7 +1529,7 @@ export const Reports: React.FC<ReportsProps> = ({
                           {entry.source}
                         </span>
                       </td>
-                      <td className="p-3 font-bold">
+                      <td className="p-3 font-bold whitespace-nowrap">
                         {entry.source === 'Patient Bill' ? (
                           <a
                             href={`?view=billing&invoiceId=${encodeURIComponent(entry.invoiceId)}`}
@@ -1302,6 +1544,9 @@ export const Reports: React.FC<ReportsProps> = ({
                         ) : (
                           <span className="text-slate-700 font-mono">{entry.invoiceId}</span>
                         )}
+                      </td>
+                      <td className="p-3 text-slate-500 whitespace-nowrap font-medium">
+                        {formatDisplayDate(entry.date.split('T')[0])}
                       </td>
                       <td className="p-3 font-semibold text-slate-800">{entry.partyName}</td>
                       <td className="p-3 text-slate-600 font-medium">{entry.hospitalName}</td>
