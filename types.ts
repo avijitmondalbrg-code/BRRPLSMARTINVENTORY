@@ -174,6 +174,9 @@ export interface ServiceInvoice {
   notes?: string;
   bankAccountName?: string;
   entryBy?: string;
+  payments?: PaymentRecord[];
+  paymentStatus?: 'Paid' | 'Partial' | 'Unpaid';
+  balanceDue?: number;
 }
 
 export interface PaymentRecord {
@@ -183,6 +186,9 @@ export interface PaymentRecord {
   method: 'Cash' | 'Account Transfer' | 'Cheque' | 'UPI' | 'EMI' | 'Credit Card' | 'Debit Card' | 'Credit Note' | 'Advance';
   note?: string;
   bankDetails?: string; // Stores which company bank account received the money
+  netAmount?: number;   // Actual net cash/bank amount received
+  tdsAmount?: number;   // TDS deducted by client/hospital
+  otherAmount?: number; // Other deduction/adjustment
 }
 
 export interface InvoiceItem {
