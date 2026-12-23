@@ -1,8 +1,8 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { Hospital, ServiceInvoice, ServiceInvoiceLine, UserRole } from '../types';
+import { Hospital, ServiceInvoice, ServiceInvoiceLine, PaymentRecord, UserRole } from '../types';
 import { COMPANY_NAME, COMPANY_TAGLINE, COMPANY_ADDRESS, COMPANY_PHONES, COMPANY_EMAIL, COMPANY_BANK_ACCOUNTS, getFinancialYear, CLINIC_GSTIN } from '../constants';
-import { Plus, Search, Trash2, Printer, Save, ArrowLeft, Landmark, Building2, Calendar, FileText, Download, X, PlusCircle, CheckCircle2, IndianRupee, Percent, Edit, RotateCcw, Filter, FileSpreadsheet, Activity } from 'lucide-react';
+import { Plus, Search, Trash2, Printer, Save, ArrowLeft, Landmark, Building2, Calendar, FileText, Download, X, PlusCircle, CheckCircle2, IndianRupee, Percent, Edit, RotateCcw, Filter, FileSpreadsheet, Activity, Wallet, CreditCard, AlertCircle } from 'lucide-react';
 
 interface ServiceBillingProps {
   hospitals: Hospital[];
@@ -35,12 +35,49 @@ const numberToWords = (num: number): string => {
     return inWords(Math.floor(num)) + 'Rupees Only';
 };
 
+const getServicePaymentSummary = (inv: ServiceInvoice) => {
+  const payments = inv.payments || [];
+  const totalPaid = payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const totalNet = payments.reduce((sum, p) => sum + (p.netAmount !== undefined ? Number(p.netAmount) || 0 : Number(p.amount) || 0), 0);
+  const totalTds = payments.reduce((sum, p) => sum + (Number(p.tdsAmount) || 0), 0);
+  const totalOther = payments.reduce((sum, p) => sum + (Number(p.otherAmount) || 0), 0);
+  const totalAmount = Number(inv.totalAmount) || 0;
+  const balanceDue = Math.max(0, totalAmount - totalPaid);
+  const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+    totalAmount > 0 && balanceDue <= 0.5
+      ? 'Paid'
+      : totalPaid > 0
+      ? 'Partial'
+      : 'Unpaid';
+  return { payments, totalPaid, totalNet, totalTds, totalOther, balanceDue, paymentStatus };
+};
+
 export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoices, onAddHospital, onUpdateHospital, onSaveInvoice, onDeleteInvoice, logo, signature, userRole, backHandlerRef }) => {
   const [viewMode, setViewMode] = useState<'list' | 'create' | 'review'>('list');
+
+  // Payment collection modal state (declared before backHandlerRef effect to avoid TDZ)
+  const [paymentModalInvoiceId, setPaymentModalInvoiceId] = useState<string | null>(null);
+  const [paymentNetAmount, setPaymentNetAmount] = useState<string>('');
+  const [paymentTdsAmount, setPaymentTdsAmount] = useState<string>('');
+  const [paymentOtherAmount, setPaymentOtherAmount] = useState<string>('');
+  const [paymentDate, setPaymentDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentRecord['method']>('Account Transfer');
+  const [paymentBank, setPaymentBank] = useState<string>(COMPANY_BANK_ACCOUNTS[0].name);
+  const [paymentNote, setPaymentNote] = useState<string>('');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<'ALL' | 'Paid' | 'Partial' | 'Unpaid'>('ALL');
+
+  const paymentModalInvoice = useMemo(() => {
+    if (!paymentModalInvoiceId) return null;
+    return invoices.find(i => i.id === paymentModalInvoiceId) || null;
+  }, [invoices, paymentModalInvoiceId]);
 
   useEffect(() => {
     if (!backHandlerRef) return;
     const handler = () => {
+      if (paymentModalInvoiceId) {
+        setPaymentModalInvoiceId(null);
+        return true;
+      }
       if (viewMode !== 'list') {
         setViewMode('list');
         return true;
@@ -53,7 +90,7 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
         backHandlerRef.current = null;
       }
     };
-  }, [viewMode, backHandlerRef]);
+  }, [viewMode, paymentModalInvoiceId, backHandlerRef]);
 
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -204,6 +241,13 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
 
   const handleFinalSave = () => {
     if(!selectedHospital || invoiceLines.length === 0) return;
+    const existingInv = editingInvoiceId ? invoices.find(i => i.id === editingInvoiceId) : undefined;
+    const existingPayments = existingInv?.payments || [];
+    const totalPaid = existingPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const balanceDue = Math.max(0, total - totalPaid);
+    const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+      total > 0 && balanceDue <= 0.5 ? 'Paid' : totalPaid > 0 ? 'Partial' : 'Unpaid';
+
     const inv: ServiceInvoice = {
       id: editingInvoiceId || generateInvoiceId(),
       hospitalId: selectedHospital.id,
@@ -238,11 +282,113 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
       roundOff: roundOff,
       totalAmount: total,
       notes,
-      bankAccountName: selectedBank
+      bankAccountName: selectedBank,
+      payments: existingPayments,
+      balanceDue,
+      paymentStatus,
+      entryBy: existingInv?.entryBy
     };
     onSaveInvoice(inv);
     setViewMode('list');
     resetForm();
+  };
+
+  const openPaymentModal = (inv: ServiceInvoice) => {
+    const { balanceDue } = getServicePaymentSummary(inv);
+    setPaymentModalInvoiceId(inv.id);
+    setPaymentNetAmount(balanceDue > 0 ? String(Number(balanceDue.toFixed(2))) : '');
+    setPaymentTdsAmount('');
+    setPaymentOtherAmount('');
+    setPaymentDate(new Date().toISOString().split('T')[0]);
+    setPaymentMethod('Account Transfer');
+    setPaymentBank(inv.bankAccountName || COMPANY_BANK_ACCOUNTS[0].name);
+    setPaymentNote('');
+  };
+
+  const applyQuickTds = (percent: number, inv: ServiceInvoice, balanceDue: number) => {
+    const baseTaxable =
+      inv.taxableAmount !== undefined
+        ? Number(inv.taxableAmount)
+        : (inv.items || []).reduce((s, it) => s + (it.taxableAmount || ((it.qty || 1) * (it.rate || 0) - (it.discount || 0))), 0);
+    const tdsBase = baseTaxable > 0 ? baseTaxable : Number(inv.totalAmount) || 0;
+    const tdsVal = Number(((tdsBase * percent) / 100).toFixed(2));
+    const otherVal = Math.max(0, parseFloat(paymentOtherAmount) || 0);
+    const netVal = Math.max(0, Number((balanceDue - tdsVal - otherVal).toFixed(2)));
+    setPaymentTdsAmount(String(tdsVal));
+    setPaymentNetAmount(String(netVal));
+  };
+
+  const handleCollectPayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!paymentModalInvoice) return;
+    const netAmt = Math.max(0, parseFloat(paymentNetAmount) || 0);
+    const tdsAmt = Math.max(0, parseFloat(paymentTdsAmount) || 0);
+    const otherAmt = Math.max(0, parseFloat(paymentOtherAmount) || 0);
+    const totalSettled = Number((netAmt + tdsAmt + otherAmt).toFixed(2));
+
+    if (totalSettled <= 0) {
+      alert('অনুগ্রহ করে Net Amount, TDS অথবা Other—অন্তত একটিতে সঠিক অ্যামাউন্ট লিখুন।');
+      return;
+    }
+
+    const newPayment: PaymentRecord = {
+      id: `SPAY-${Date.now()}`,
+      date: paymentDate || new Date().toISOString().split('T')[0],
+      amount: totalSettled,
+      netAmount: netAmt,
+      tdsAmount: tdsAmt,
+      otherAmount: otherAmt,
+      method: paymentMethod,
+      bankDetails: paymentMethod === 'Cash' ? '' : paymentBank,
+      note: paymentNote.trim()
+    };
+
+    const updatedPayments = [...(paymentModalInvoice.payments || []), newPayment];
+    const totalPaid = updatedPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const balanceDue = Math.max(0, (Number(paymentModalInvoice.totalAmount) || 0) - totalPaid);
+    const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+      (Number(paymentModalInvoice.totalAmount) || 0) > 0 && balanceDue <= 0.5
+        ? 'Paid'
+        : totalPaid > 0
+        ? 'Partial'
+        : 'Unpaid';
+
+    const updatedInvoice: ServiceInvoice = {
+      ...paymentModalInvoice,
+      payments: updatedPayments,
+      balanceDue,
+      paymentStatus
+    };
+
+    onSaveInvoice(updatedInvoice);
+    setPaymentNetAmount(balanceDue > 0 ? String(Number(balanceDue.toFixed(2))) : '');
+    setPaymentTdsAmount('');
+    setPaymentOtherAmount('');
+    setPaymentNote('');
+  };
+
+  const handleDeleteServicePayment = (inv: ServiceInvoice, paymentId: string) => {
+    if (!window.confirm('আপনি কি নিশ্চিতভাবে এই পেমেন্ট রেকর্ডটি ডিলিট করতে চান? এতে বিলের বকেয়া (Due) বেড়ে যাবে।')) return;
+    const updatedPayments = (inv.payments || []).filter(p => p.id !== paymentId);
+    const totalPaid = updatedPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+    const balanceDue = Math.max(0, (Number(inv.totalAmount) || 0) - totalPaid);
+    const paymentStatus: 'Paid' | 'Partial' | 'Unpaid' =
+      (Number(inv.totalAmount) || 0) > 0 && balanceDue <= 0.5
+        ? 'Paid'
+        : totalPaid > 0
+        ? 'Partial'
+        : 'Unpaid';
+
+    const updatedInvoice: ServiceInvoice = {
+      ...inv,
+      payments: updatedPayments,
+      balanceDue,
+      paymentStatus
+    };
+    onSaveInvoice(updatedInvoice);
+    setPaymentNetAmount(balanceDue > 0 ? String(Number(balanceDue.toFixed(2))) : '');
+    setPaymentTdsAmount('');
+    setPaymentOtherAmount('');
   };
 
   const applyDatePreset = (preset: 'all' | 'today' | 'this_month' | 'last_month' | 'this_fy') => {
@@ -285,6 +431,7 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
     setStartDate('');
     setEndDate('');
     setDatePreset('all');
+    setPaymentStatusFilter('ALL');
   };
 
   const exportToCSV = () => {
@@ -314,6 +461,13 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
       'Total GST / Tax (INR)',
       'Round Off (INR)',
       'Net Payable Amount (INR)',
+      'Net Received (INR)',
+      'TDS Amount (INR)',
+      'Other Amount (INR)',
+      'Total Settled / Paid (INR)',
+      'Balance Due (INR)',
+      'Payment Status',
+      'Payment Details',
       'Bank Account Name',
       'Entered By',
       'Invoice Remarks'
@@ -358,6 +512,21 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
         calculatedTax,
         inv.roundOff || 0,
         inv.totalAmount || 0,
+        getServicePaymentSummary(inv).totalNet,
+        getServicePaymentSummary(inv).totalTds,
+        getServicePaymentSummary(inv).totalOther,
+        getServicePaymentSummary(inv).totalPaid,
+        getServicePaymentSummary(inv).balanceDue,
+        escapeCsv(getServicePaymentSummary(inv).paymentStatus),
+        escapeCsv((inv.payments || []).map(p => {
+          const net = p.netAmount !== undefined ? p.netAmount : p.amount;
+          const tds = p.tdsAmount || 0;
+          const oth = p.otherAmount || 0;
+          const parts = [`Net: ₹${net}`];
+          if (tds > 0) parts.push(`TDS: ₹${tds}`);
+          if (oth > 0) parts.push(`Other: ₹${oth}`);
+          return `${p.date} | ${p.method} | Total: ₹${p.amount} (${parts.join(', ')})${p.bankDetails ? ` (${p.bankDetails})` : ''}${p.note ? ` [${p.note}]` : ''}`;
+        }).join('; ')),
         escapeCsv(inv.bankAccountName || ''),
         escapeCsv(inv.entryBy || ''),
         escapeCsv(inv.notes || '')
@@ -396,15 +565,19 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
         
         const matchesStart = !startDate || i.date >= startDate;
         const matchesEnd = !endDate || i.date <= endDate;
+        const { paymentStatus } = getServicePaymentSummary(i);
+        const matchesStatus = paymentStatusFilter === 'ALL' || paymentStatus === paymentStatusFilter;
 
-        return matchesSearch && matchesStart && matchesEnd;
+        return matchesSearch && matchesStart && matchesEnd && matchesStatus;
       })
       .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
-  }, [invoices, searchTerm, startDate, endDate]);
+  }, [invoices, searchTerm, startDate, endDate, paymentStatusFilter]);
 
   const summaryStats = useMemo(() => {
     const totalCount = filtered.length;
     const totalAmount = filtered.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
+    const totalCollected = filtered.reduce((sum, inv) => sum + getServicePaymentSummary(inv).totalPaid, 0);
+    const totalBalanceDue = filtered.reduce((sum, inv) => sum + getServicePaymentSummary(inv).balanceDue, 0);
     const totalTaxable = filtered.reduce((sum, inv) => {
       if (inv.taxableAmount !== undefined) return sum + inv.taxableAmount;
       const itemsTaxable = (inv.items || []).reduce((s, it) => s + (it.taxableAmount || ((it.qty || 1) * (it.rate || 0) - (it.discount || 0))), 0);
@@ -416,10 +589,10 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
     }, 0);
     const totalDiscount = filtered.reduce((sum, inv) => sum + (inv.totalDiscount || 0), 0);
     const totalServices = filtered.reduce((sum, inv) => sum + (inv.items ? inv.items.reduce((s, it) => s + (it.qty || 1), 0) : 0), 0);
-    return { totalCount, totalAmount, totalTaxable, totalTax, totalDiscount, totalServices };
+    return { totalCount, totalAmount, totalCollected, totalBalanceDue, totalTaxable, totalTax, totalDiscount, totalServices };
   }, [filtered]);
 
-  const isFilterActive = searchTerm || startDate || endDate || datePreset !== 'all';
+  const isFilterActive = searchTerm || startDate || endDate || datePreset !== 'all' || paymentStatusFilter !== 'ALL';
 
   if (viewMode === 'list') {
     return (
@@ -595,13 +768,45 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
               </span>
             )}
           </div>
+
+          {/* Payment Status Filter Pills */}
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100">
+            <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mr-1">
+              পেমেন্ট স্ট্যাটাস:
+            </span>
+            {([
+              { id: 'ALL', label: 'All Bills' },
+              { id: 'Unpaid', label: 'Unpaid (বাকি)' },
+              { id: 'Partial', label: 'Partial (আংশিক)' },
+              { id: 'Paid', label: 'Paid (পরিশোধিত)' }
+            ] as const).map(st => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => setPaymentStatusFilter(st.id)}
+                className={`px-3 py-1 rounded-lg text-xs font-bold transition border ${
+                  paymentStatusFilter === st.id
+                    ? st.id === 'Paid'
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                      : st.id === 'Partial'
+                      ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                      : st.id === 'Unpaid'
+                      ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                      : 'bg-[#3159a6] text-white border-[#3159a6] shadow-sm'
+                    : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Summary Metric Cards */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
           <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between">
             <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট ইনভয়েস (Invoices)</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট ইনভয়েস</p>
               <p className="text-2xl font-black text-gray-800 mt-1">{summaryStats.totalCount}</p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center font-bold">
@@ -611,8 +816,8 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
 
           <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between">
             <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">ট্যাক্সেবল মান (Taxable)</p>
-              <p className="text-2xl font-black text-indigo-700 mt-1">₹{summaryStats.totalTaxable.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">ট্যাক্সেবল মান</p>
+              <p className="text-xl font-black text-indigo-700 mt-1">₹{summaryStats.totalTaxable.toLocaleString('en-IN')}</p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
               <Activity size={20} />
@@ -621,8 +826,8 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
 
           <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between">
             <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট জিএসটি (GST Tax)</p>
-              <p className="text-2xl font-black text-rose-600 mt-1">₹{summaryStats.totalTax.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট জিএসটি</p>
+              <p className="text-xl font-black text-rose-600 mt-1">₹{summaryStats.totalTax.toLocaleString('en-IN')}</p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center font-bold">
               <Percent size={18} />
@@ -631,23 +836,38 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
 
           <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between">
             <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট নেট রেভিনিউ (Net Revenue)</p>
-              <p className="text-2xl font-black text-emerald-700 mt-1">₹{summaryStats.totalAmount.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">নেট রেভিনিউ</p>
+              <p className="text-xl font-black text-slate-900 mt-1">₹{summaryStats.totalAmount.toLocaleString('en-IN')}</p>
             </div>
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
+            <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center font-bold">
               <IndianRupee size={20} />
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 flex items-center justify-between col-span-2 md:col-span-1">
+          <div className="bg-white p-4 rounded-2xl shadow-sm border border-emerald-100 flex items-center justify-between">
             <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">মোট ডিসকাউন্ট (Discounts)</p>
-              <p className="text-2xl font-black text-amber-600 mt-1">₹{summaryStats.totalDiscount.toLocaleString('en-IN')}</p>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-600">আদায় (Collected)</p>
+              <p className="text-xl font-black text-emerald-700 mt-1">₹{summaryStats.totalCollected.toLocaleString('en-IN')}</p>
             </div>
-            <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center font-bold">
-              <Percent size={18} />
+            <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
+              <CheckCircle2 size={20} />
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setPaymentStatusFilter(prev => prev === 'Unpaid' ? 'ALL' : 'Unpaid')}
+            className="text-left bg-white p-4 rounded-2xl shadow-sm border border-amber-100 hover:border-amber-300 flex items-center justify-between transition"
+            title="Click to filter Unpaid bills"
+          >
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-amber-600">বকেয়া (Balance Due)</p>
+              <p className="text-xl font-black text-rose-600 mt-1">₹{summaryStats.totalBalanceDue.toLocaleString('en-IN')}</p>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center font-bold">
+              <Wallet size={20} />
+            </div>
+          </button>
         </div>
 
         {/* Invoices List Table */}
@@ -676,13 +896,14 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
                   <th className="p-4">Services / Items</th>
                   <th className="p-4 text-right">Taxable & GST</th>
                   <th className="p-4 text-right">Total Amount</th>
+                  <th className="p-4 text-center">Payment Status</th>
                   <th className="p-4 text-center">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y text-sm">
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-16 text-center text-gray-400 space-y-2">
+                    <td colSpan={8} className="p-16 text-center text-gray-400 space-y-2">
                       <FileText className="mx-auto text-gray-300" size={40} />
                       <p className="font-bold text-gray-500">কোনো সার্ভিস ইনভয়েস পাওয়া যায়নি</p>
                       {isFilterActive && (
@@ -698,6 +919,7 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
                 ) : filtered.map(inv => {
                   const invTaxable = inv.taxableAmount !== undefined ? inv.taxableAmount : (inv.items || []).reduce((s, it) => s + (it.taxableAmount || ((it.qty || 1) * (it.rate || 0) - (it.discount || 0))), 0);
                   const invTax = inv.taxAmount !== undefined ? inv.taxAmount : (inv.items || []).reduce((s, it) => s + (it.taxAmount || 0), 0);
+                  const paySummary = getServicePaymentSummary(inv);
 
                   return (
                     <tr key={inv.id} className="hover:bg-slate-50/50 transition">
@@ -744,8 +966,57 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
                       <td className="p-4 text-right font-black text-base text-gray-900 whitespace-nowrap">
                         ₹{inv.totalAmount.toLocaleString('en-IN')}
                       </td>
+                      <td className="p-4 text-center whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openPaymentModal(inv)}
+                          className="inline-flex flex-col items-center gap-0.5 group"
+                          title="Click to collect or view payment history"
+                        >
+                          <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                            paySummary.paymentStatus === 'Paid'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : paySummary.paymentStatus === 'Partial'
+                              ? 'bg-amber-50 text-amber-700 border-amber-200'
+                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          }`}>
+                            {paySummary.paymentStatus}
+                          </span>
+                          {paySummary.totalPaid > 0 && (
+                            <span className="text-[10px] font-bold text-emerald-700">
+                              Paid: ₹{Math.round(paySummary.totalPaid).toLocaleString('en-IN')}
+                            </span>
+                          )}
+                          {(paySummary.totalTds > 0 || paySummary.totalOther > 0) && (
+                            <span className="text-[9px] font-bold text-indigo-600">
+                              {paySummary.totalTds > 0 ? `TDS: ₹${Math.round(paySummary.totalTds).toLocaleString('en-IN')}` : ''}
+                              {paySummary.totalTds > 0 && paySummary.totalOther > 0 ? ' • ' : ''}
+                              {paySummary.totalOther > 0 ? `Oth: ₹${Math.round(paySummary.totalOther).toLocaleString('en-IN')}` : ''}
+                            </span>
+                          )}
+                          {paySummary.balanceDue > 0.5 && (
+                            <span className="text-[10px] font-bold text-rose-600">
+                              Due: ₹{Math.round(paySummary.balanceDue).toLocaleString('en-IN')}
+                            </span>
+                          )}
+                        </button>
+                      </td>
                       <td className="p-4 text-center">
-                        <div className="flex justify-center gap-1.5">
+                        <div className="flex justify-center items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openPaymentModal(inv)}
+                            className={`px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition whitespace-nowrap ${
+                              paySummary.balanceDue > 0.5
+                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
+                                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
+                            }`}
+                            title={paySummary.balanceDue > 0.5 ? 'Collect Payment' : 'View Payment History'}
+                          >
+                            <Wallet size={13} />
+                            <span>{paySummary.balanceDue > 0.5 ? 'Collect' : 'Paid'}</span>
+                          </button>
+
                           <button 
                             onClick={() => { 
                               setSelectedHospital(inv.hospitalDetails); 
@@ -804,6 +1075,325 @@ export const ServiceBilling: React.FC<ServiceBillingProps> = ({ hospitals, invoi
             </table>
           </div>
         </div>
+
+        {/* Collect Payment Modal */}
+        {paymentModalInvoice && (() => {
+          const modalSummary = getServicePaymentSummary(paymentModalInvoice);
+          const entryNet = Math.max(0, parseFloat(paymentNetAmount) || 0);
+          const entryTds = Math.max(0, parseFloat(paymentTdsAmount) || 0);
+          const entryOther = Math.max(0, parseFloat(paymentOtherAmount) || 0);
+          const entryTotalSettled = Number((entryNet + entryTds + entryOther).toFixed(2));
+          const projectedDue = Number((modalSummary.balanceDue - entryTotalSettled).toFixed(2));
+
+          return (
+            <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[150] p-4 overflow-y-auto">
+              <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl flex flex-col max-h-[92vh] overflow-hidden animate-fade-in my-auto border border-gray-100">
+                <div className="bg-[#3159a6] text-white p-5 flex justify-between items-center flex-shrink-0">
+                  <div>
+                    <h3 className="text-base font-black uppercase tracking-wider flex items-center gap-2">
+                      <Wallet size={20} /> Collect Service Bill Payment
+                    </h3>
+                    <p className="text-xs text-blue-100 font-semibold mt-0.5">
+                      {paymentModalInvoice.id} • {paymentModalInvoice.hospitalName}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentModalInvoiceId(null)}
+                    className="p-1.5 rounded-xl hover:bg-white/15 transition"
+                  >
+                    <X size={22} />
+                  </button>
+                </div>
+
+                <div className="p-6 space-y-6 overflow-y-auto">
+                  {/* Invoice Financial Summary */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-center">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Bill Total</p>
+                      <p className="text-lg font-black text-slate-900 mt-1">₹{Number(paymentModalInvoice.totalAmount || 0).toLocaleString('en-IN')}</p>
+                    </div>
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 text-center">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-emerald-600">Total Settled</p>
+                      <p className="text-lg font-black text-emerald-700 mt-1">₹{modalSummary.totalPaid.toLocaleString('en-IN')}</p>
+                      {(modalSummary.totalTds > 0 || modalSummary.totalOther > 0) && (
+                        <p className="text-[10px] font-bold text-emerald-700/80 mt-0.5">
+                          Net ₹{modalSummary.totalNet.toLocaleString('en-IN')}
+                          {modalSummary.totalTds > 0 ? ` • TDS ₹${modalSummary.totalTds.toLocaleString('en-IN')}` : ''}
+                          {modalSummary.totalOther > 0 ? ` • Oth ₹${modalSummary.totalOther.toLocaleString('en-IN')}` : ''}
+                        </p>
+                      )}
+                    </div>
+                    <div className={`${modalSummary.balanceDue > 0.5 ? 'bg-rose-50 border-rose-200' : 'bg-emerald-50 border-emerald-200'} border rounded-2xl p-3.5 text-center`}>
+                      <p className={`text-[10px] font-black uppercase tracking-wider ${modalSummary.balanceDue > 0.5 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                        {modalSummary.balanceDue > 0.5 ? 'Balance Due' : 'Status'}
+                      </p>
+                      <p className={`text-lg font-black mt-1 ${modalSummary.balanceDue > 0.5 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                        {modalSummary.balanceDue > 0.5 ? `₹${modalSummary.balanceDue.toLocaleString('en-IN')}` : 'Fully Paid'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* New Payment Form */}
+                  {modalSummary.balanceDue > 0.5 ? (
+                    <form onSubmit={handleCollectPayment} className="bg-gray-50 p-5 rounded-2xl border border-gray-200 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
+                          <CreditCard size={15} className="text-[#3159a6]" /> Add Payment Breakdown
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const balancedNet = Math.max(0, Number((modalSummary.balanceDue - entryTds - entryOther).toFixed(2)));
+                            setPaymentNetAmount(String(balancedNet));
+                          }}
+                          className="text-[11px] font-bold text-[#3159a6] hover:underline"
+                        >
+                          Adjust Net to Balance Due
+                        </button>
+                      </div>
+
+                      {/* 3-Column Amount Breakdown: Net Amount, TDS, Other */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-emerald-700 mb-1">Net Amount (₹) *</label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 font-black text-emerald-700">₹</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={paymentNetAmount}
+                              onChange={e => setPaymentNetAmount(e.target.value)}
+                              placeholder="0.00"
+                              className="w-full pl-7 pr-3 py-2.5 bg-white border-2 border-emerald-200 rounded-xl font-black text-base text-emerald-800 outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                          <p className="text-[9px] font-semibold text-gray-400 mt-0.5 ml-1">Bank / Cash received</p>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-[10px] font-black uppercase text-indigo-700">TDS (₹)</label>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => applyQuickTds(2, paymentModalInvoice, modalSummary.balanceDue)}
+                                className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-700 text-[9px] font-black transition"
+                                title="Calculate 2% TDS on taxable amount"
+                              >
+                                2%
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => applyQuickTds(10, paymentModalInvoice, modalSummary.balanceDue)}
+                                className="px-1.5 py-0.5 rounded bg-indigo-100 hover:bg-indigo-200 text-indigo-700 text-[9px] font-black transition"
+                                title="Calculate 10% TDS on taxable amount"
+                              >
+                                10%
+                              </button>
+                            </div>
+                          </div>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 font-black text-indigo-600">₹</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={paymentTdsAmount}
+                              onChange={e => setPaymentTdsAmount(e.target.value)}
+                              placeholder="0.00"
+                              className="w-full pl-7 pr-3 py-2.5 bg-white border-2 border-indigo-200 rounded-xl font-black text-base text-indigo-800 outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                          <p className="text-[9px] font-semibold text-gray-400 mt-0.5 ml-1">Tax deducted at source</p>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-amber-700 mb-1">Other (₹)</label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 font-black text-amber-600">₹</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={paymentOtherAmount}
+                              onChange={e => setPaymentOtherAmount(e.target.value)}
+                              placeholder="0.00"
+                              className="w-full pl-7 pr-3 py-2.5 bg-white border-2 border-amber-200 rounded-xl font-black text-base text-amber-800 outline-none focus:border-amber-500"
+                            />
+                          </div>
+                          <p className="text-[9px] font-semibold text-gray-400 mt-0.5 ml-1">Other deduction / adj.</p>
+                        </div>
+                      </div>
+
+                      {/* Live Total Settled Preview */}
+                      <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="font-bold text-gray-600">
+                          Total Settled:{' '}
+                          <span className="font-black text-[#3159a6] text-sm">
+                            ₹{entryTotalSettled.toLocaleString('en-IN')}
+                          </span>
+                          <span className="text-[10px] text-gray-400 ml-1.5">
+                            (Net ₹{entryNet.toLocaleString('en-IN')} + TDS ₹{entryTds.toLocaleString('en-IN')} + Other ₹{entryOther.toLocaleString('en-IN')})
+                          </span>
+                        </div>
+                        <div className={`font-black text-[11px] ${projectedDue < -0.5 ? 'text-rose-600' : projectedDue <= 0.5 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                          {projectedDue < -0.5
+                            ? `Exceeds due by ₹${Math.abs(projectedDue).toLocaleString('en-IN')}`
+                            : projectedDue <= 0.5
+                            ? 'Bill will be Paid'
+                            : `Remaining Due: ₹${projectedDue.toLocaleString('en-IN')}`}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-gray-400 mb-1">Payment Date *</label>
+                          <input
+                            type="date"
+                            required
+                            value={paymentDate}
+                            onChange={e => setPaymentDate(e.target.value)}
+                            className="w-full px-3 py-2.5 bg-white border-2 border-gray-200 rounded-xl font-bold text-sm text-gray-800 outline-none focus:border-emerald-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-gray-400 mb-1">Payment Mode</label>
+                          <select
+                            value={paymentMethod}
+                            onChange={e => setPaymentMethod(e.target.value as PaymentRecord['method'])}
+                            className="w-full px-3 py-2.5 bg-white border-2 border-gray-200 rounded-xl font-bold text-sm text-gray-800 outline-none focus:border-emerald-500"
+                          >
+                            <option value="Account Transfer">Account Transfer</option>
+                            <option value="Cheque">Cheque</option>
+                            <option value="UPI">UPI</option>
+                            <option value="Cash">Cash</option>
+                            <option value="Credit Card">Credit Card</option>
+                            <option value="Debit Card">Debit Card</option>
+                            <option value="Credit Note">Credit Note</option>
+                            <option value="Advance">Advance</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-black uppercase text-gray-400 mb-1">Company Bank</label>
+                          <select
+                            value={paymentBank}
+                            onChange={e => setPaymentBank(e.target.value)}
+                            disabled={paymentMethod === 'Cash'}
+                            className="w-full px-3 py-2.5 bg-white border-2 border-gray-200 rounded-xl font-bold text-sm text-gray-800 outline-none focus:border-emerald-500 disabled:opacity-50"
+                          >
+                            {COMPANY_BANK_ACCOUNTS.map(b => (
+                              <option key={b.name} value={b.name}>{b.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-gray-400 mb-1">Reference / UTR / Cheque No / Other Note</label>
+                        <input
+                          type="text"
+                          value={paymentNote}
+                          onChange={e => setPaymentNote(e.target.value)}
+                          placeholder="e.g. UTR123456, Cheque #004512, reason for Other deduction..."
+                          className="w-full px-3 py-2.5 bg-white border-2 border-gray-200 rounded-xl font-medium text-sm text-gray-700 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-3 rounded-xl font-black uppercase tracking-widest text-xs shadow-lg transition active:scale-[0.99] flex items-center justify-center gap-2"
+                      >
+                        <CheckCircle2 size={16} /> Record Payment (₹{entryTotalSettled.toLocaleString('en-IN')})
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex items-center gap-3 text-emerald-800">
+                      <CheckCircle2 size={22} className="shrink-0 text-emerald-600" />
+                      <div>
+                        <p className="font-black text-sm">এই বিলের সম্পূর্ণ পেমেন্ট আদায় হয়ে গেছে!</p>
+                        <p className="text-xs font-medium text-emerald-700">নিচে পেমেন্ট হিস্ট্রি দেখতে পারবেন।</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Payment History */}
+                  <div className="space-y-2.5">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-gray-500 flex items-center justify-between">
+                      <span>Payment History ({modalSummary.payments.length})</span>
+                    </h4>
+
+                    {modalSummary.payments.length === 0 ? (
+                      <div className="p-6 text-center bg-gray-50 rounded-2xl border border-dashed border-gray-200 text-gray-400 text-xs font-semibold flex flex-col items-center gap-1.5">
+                        <AlertCircle size={20} className="text-gray-300" />
+                        <span>এখনও কোনো পেমেন্ট রেকর্ড করা হয়নি।</span>
+                      </div>
+                    ) : (
+                      <div className="divide-y border border-gray-200 rounded-2xl overflow-hidden bg-white">
+                        {modalSummary.payments.map(pay => {
+                          const pNet = pay.netAmount !== undefined ? Number(pay.netAmount) || 0 : Number(pay.amount) || 0;
+                          const pTds = Number(pay.tdsAmount) || 0;
+                          const pOther = Number(pay.otherAmount) || 0;
+                          return (
+                            <div key={pay.id} className="p-3.5 flex items-center justify-between gap-3 hover:bg-gray-50 transition">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-black text-slate-900 text-sm">₹{Number(pay.amount || 0).toLocaleString('en-IN')}</span>
+                                  <span className="px-2 py-0.5 rounded bg-blue-50 text-[#3159a6] border border-blue-200 text-[10px] font-bold">
+                                    {pay.method}
+                                  </span>
+                                  <span className="text-[11px] font-semibold text-gray-500">
+                                    {new Date(pay.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                                  <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Net: ₹{pNet.toLocaleString('en-IN')}
+                                  </span>
+                                  {pTds > 0 && (
+                                    <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      TDS: ₹{pTds.toLocaleString('en-IN')}
+                                    </span>
+                                  )}
+                                  {pOther > 0 && (
+                                    <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                      Other: ₹{pOther.toLocaleString('en-IN')}
+                                    </span>
+                                  )}
+                                </div>
+                                {(pay.bankDetails || pay.note) && (
+                                  <p className="text-[11px] text-gray-500 truncate">
+                                    {pay.bankDetails ? `Bank: ${pay.bankDetails}` : ''}
+                                    {pay.bankDetails && pay.note ? ' • ' : ''}
+                                    {pay.note || ''}
+                                  </p>
+                                )}
+                              </div>
+
+                              {userRole === 'admin' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteServicePayment(paymentModalInvoice, pay.id)}
+                                  className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg transition shrink-0"
+                                  title="Delete Payment Record"
+                                >
+                                  <Trash2 size={15} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
     );
   }
