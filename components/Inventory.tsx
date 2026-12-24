@@ -1,13 +1,16 @@
 import React, { useState, useMemo } from 'react';
-import { HearingAid, LOCATIONS, BRANDS, UserRole } from '../types';
+import { HearingAid, PurchaseRecord, LOCATIONS, BRANDS, UserRole } from '../types';
 import { 
   Plus, Search, Package, Layers, List, MapPin, CheckCircle, 
   XCircle, Truck, Edit, Trash2, X, ChevronRight, Hash, 
-  Download, Calendar, Filter, RotateCcw, IndianRupee, Clock, Check
+  Download, Calendar, Filter, RotateCcw, IndianRupee, Clock, Check, BarChart3
 } from 'lucide-react';
+import { InventoryReport } from './InventoryReport';
 
 interface InventoryProps {
   inventory: HearingAid[];
+  purchases?: PurchaseRecord[];
+  logo?: string;
   onAdd: (item: HearingAid | HearingAid[]) => void;
   onUpdate: (item: HearingAid) => void;
   onDelete: (itemId: string) => void;
@@ -23,8 +26,8 @@ const formatLocalDate = (d: Date): string => {
   return `${y}-${m}-${day}`;
 };
 
-export const Inventory: React.FC<InventoryProps> = ({ inventory, onAdd, onUpdate, onDelete, userRole }) => {
-  const [viewType, setViewType] = useState<'grouped' | 'list'>('grouped');
+export const Inventory: React.FC<InventoryProps> = ({ inventory, purchases = [], logo, onAdd, onUpdate, onDelete, userRole }) => {
+  const [viewType, setViewType] = useState<'grouped' | 'list' | 'report'>('grouped');
   const [showAddModal, setShowAddModal] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [locationFilter, setLocationFilter] = useState('ALL');
@@ -293,7 +296,7 @@ export const Inventory: React.FC<InventoryProps> = ({ inventory, onAdd, onUpdate
   return (
     <div className="space-y-6">
       {/* Header Bar */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-3xl shadow-sm border border-gray-100">
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-3xl shadow-sm border border-gray-100 print:hidden">
         <div>
           <div className="flex items-center gap-3">
             <div className="p-3 bg-blue-50 text-[#3159a6] rounded-2xl shadow-sm">
@@ -324,14 +327,22 @@ export const Inventory: React.FC<InventoryProps> = ({ inventory, onAdd, onUpdate
             >
               <List size={14} /> Serial Details
             </button>
+            <button 
+              onClick={() => setViewType('report')}
+              className={`px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 transition cursor-pointer ${viewType === 'report' ? 'bg-[#3159a6] text-white shadow-md' : 'text-gray-500 hover:text-gray-800'}`}
+            >
+              <BarChart3 size={14} /> Stock Report
+            </button>
           </div>
-          <button 
-            onClick={exportToCSV} 
-            className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-3 rounded-2xl flex items-center gap-2 shadow-lg shadow-emerald-600/20 transition font-black uppercase text-[10px] tracking-widest cursor-pointer active:scale-95"
-            title="Download CSV report for current date range and filters"
-          >
-            <Download size={16} /> Export Stock Report
-          </button>
+          {viewType !== 'report' && (
+            <button 
+              onClick={exportToCSV} 
+              className="bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-3 rounded-2xl flex items-center gap-2 shadow-lg shadow-emerald-600/20 transition font-black uppercase text-[10px] tracking-widest cursor-pointer active:scale-95"
+              title="Download CSV report for current date range and filters"
+            >
+              <Download size={16} /> Export Stock Report
+            </button>
+          )}
           {userRole === 'admin' && (
             <button 
               onClick={handleOpenAdd} 
@@ -343,6 +354,15 @@ export const Inventory: React.FC<InventoryProps> = ({ inventory, onAdd, onUpdate
         </div>
       </div>
 
+      {viewType === 'report' ? (
+        <InventoryReport
+          inventory={inventory}
+          purchases={purchases}
+          logo={logo}
+          userRole={userRole}
+        />
+      ) : (
+        <>
       {/* Stock KPI Summary Cards (Reflects Filtered Date Range & Filters) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm flex items-center gap-4">
@@ -660,6 +680,8 @@ export const Inventory: React.FC<InventoryProps> = ({ inventory, onAdd, onUpdate
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* Add / Edit Modal */}
       {showAddModal && (
