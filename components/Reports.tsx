@@ -28,7 +28,7 @@ interface ReportsProps {
 }
 
 type ReportTab = 'hearing-aid-sales' | 'hospital-sales';
-type MetricMode = 'QTY' | 'AMOUNT' | 'TAXABLE';
+type MetricMode = 'QTY' | 'AMOUNT' | 'TAXABLE' | 'MRP';
 type CategoryFilter = 'HEARING_AIDS' | 'ALL';
 type GroupMode = 'PRODUCT' | 'BRAND';
 type HospitalSourceFilter = 'ALL' | 'PATIENT_ONLY' | 'SERVICE_ONLY';
@@ -52,6 +52,8 @@ interface CellDetailEntry {
   productLabel: string;
   serialOrHsn: string;
   qty: number;
+  mrpValue: number;
+  discountAmount: number;
   taxableValue: number;
   totalAmount: number;
 }
@@ -64,10 +66,13 @@ interface MatrixRow {
   colQty: Record<string, number>;
   colAmount: Record<string, number>;
   colTaxable: Record<string, number>;
+  colMrp: Record<string, number>;
   colDetails: Record<string, CellDetailEntry[]>;
   totalQty: number;
   totalAmount: number;
   totalTaxable: number;
+  totalMrp: number;
+  totalDiscount: number;
 }
 
 const NON_HEARING_AID_BRANDS = new Set([
@@ -147,6 +152,7 @@ export const Reports: React.FC<ReportsProps> = ({
   invoices,
   serviceInvoices = [],
   hospitals = [],
+  inventory = [],
 }) => {
   const [activeReport, setActiveReport] = useState<ReportTab>('hearing-aid-sales');
   const [dateMode, setDateMode] = useState<DateMode>('MONTH');
@@ -407,6 +413,30 @@ export const Reports: React.FC<ReportsProps> = ({
     return { name: 'Direct / Clinic', isDirect: true };
   };
 
+  const inventoryPriceMap = useMemo(() => {
+    const byId = new Map<string, number>();
+    const bySerial = new Map<string, number>();
+    (inventory || []).forEach(item => {
+      const price = Number(item.price) || 0;
+      if (price <= 0) return;
+      if (item.id) byId.set(item.id, price);
+      if (item.serialNumber) bySerial.set(item.serialNumber.trim().toUpperCase(), price);
+    });
+    return { byId, bySerial };
+  }, [inventory]);
+
+  const getInvoiceItemMrpValue = (item: InvoiceItem, qty: number, taxableAmt: number): number => {
+    const unitPrice = Number(item.price) || 0;
+    if (unitPrice > 0) return unitPrice * qty;
+    const invPrice =
+      (item.hearingAidId && inventoryPriceMap.byId.get(item.hearingAidId)) ||
+      (item.serialNumber && inventoryPriceMap.bySerial.get(item.serialNumber.trim().toUpperCase())) ||
+      0;
+    if (invPrice > 0) return invPrice * qty;
+    const disc = Number(item.discount) || 0;
+    return taxableAmt + disc;
+  };
+
   const createEmptyRow = (key: string, productName: string, brand: string, hospitalName?: string): MatrixRow => ({
     key,
     productName,
@@ -415,11 +445,40 @@ export const Reports: React.FC<ReportsProps> = ({
     colQty: {},
     colAmount: {},
     colTaxable: {},
+    colMrp: {},
     colDetails: {},
     totalQty: 0,
     totalAmount: 0,
     totalTaxable: 0,
+    totalMrp: 0,
+    totalDiscount: 0,
   });
+
+  // Helper: compute invoice-level Special Consideration / global discount to allocate across line items
+  const getPatientInvoiceGlobalDiscount = (inv: Invoice, linesRawTotal: number): number => {
+    const rawVal = Number(inv.discountValue) || 0;
+    if (rawVal > 0) {
+      if (inv.discountType === 'percent') {
+        return Math.min(linesRawTotal, (linesRawTotal * rawVal) / 100);
+      }
+      return Math.min(linesRawTotal, rawVal);
+    }
+    const finalTot = Number(inv.finalTotal);
+    if (Number.isFinite(finalTot) && finalTot >= 0 && linesRawTotal > finalTot + 0.5) {
+      return Math.min(linesRawTotal, linesRawTotal - finalTot);
+    }
+    return 0;
+  };
+
+  const getServiceInvoiceGlobalDiscount = (sinv: ServiceInvoice, linesRawTotal: number): number => {
+    const adj = Number(sinv.globalAdjustment) || 0;
+    if (adj > 0) return Math.min(linesRawTotal, adj);
+    const finalTot = Number(sinv.totalAmount);
+    if (Number.isFinite(finalTot) && finalTot >= 0 && linesRawTotal > finalTot + 0.5) {
+      return Math.min(linesRawTotal, linesRawTotal - finalTot);
+    }
+    return 0;
+  };
 
   // Report 1: Hearing Aid Sales Matrix
   const { haRows, availableBrands } = useMemo(() => {
@@ -433,7 +492,11 @@ export const Reports: React.FC<ReportsProps> = ({
       const colKey = getColumnKeyForDate(parsed);
       const resolvedHosp = resolvePatientInvoiceHospital(inv);
 
-      (inv.items || []).forEach(item => {
+      const invItems = inv.items || [];
+      const invLinesRawTotal = invItems.reduce((sum, it) => sum + (Number(it.totalAmount) || 0), 0);
+      const invGlobalDisc = getPatientInvoiceGlobalDiscount(inv, invLinesRawTotal);
+
+      invItems.forEach(item => {
         if (categoryFilter === 'HEARING_AIDS' && !isHearingAidLineItem(item)) {
           return;
         }
@@ -457,8 +520,13 @@ export const Reports: React.FC<ReportsProps> = ({
         }
 
         const qty = Number(item.qty) > 0 ? Number(item.qty) : 1;
-        const totalAmt = Number(item.totalAmount) || 0;
-        const taxableAmt = Number(item.taxableValue) || totalAmt;
+        const rawLineTotal = Number(item.totalAmount) || 0;
+        const taxableAmt = Number(item.taxableValue) || rawLineTotal;
+        const mrpAmt = getInvoiceItemMrpValue(item, qty, taxableAmt);
+        const share = invLinesRawTotal > 0 ? rawLineTotal / invLinesRawTotal : invItems.length > 0 ? 1 / invItems.length : 0;
+        const allocatedGlobalDisc = invGlobalDisc * share;
+        const netPayableAmt = Math.max(0, rawLineTotal - allocatedGlobalDisc);
+        const lineDiscountAmt = Math.max(0, mrpAmt - taxableAmt) + allocatedGlobalDisc;
 
         let row = productMap.get(key);
         if (!row) {
@@ -467,11 +535,14 @@ export const Reports: React.FC<ReportsProps> = ({
         }
 
         row.colQty[colKey] = (row.colQty[colKey] || 0) + qty;
-        row.colAmount[colKey] = (row.colAmount[colKey] || 0) + totalAmt;
+        row.colAmount[colKey] = (row.colAmount[colKey] || 0) + netPayableAmt;
         row.colTaxable[colKey] = (row.colTaxable[colKey] || 0) + taxableAmt;
+        row.colMrp[colKey] = (row.colMrp[colKey] || 0) + mrpAmt;
         row.totalQty += qty;
-        row.totalAmount += totalAmt;
+        row.totalAmount += netPayableAmt;
         row.totalTaxable += taxableAmt;
+        row.totalMrp += mrpAmt;
+        row.totalDiscount += lineDiscountAmt;
 
         if (!row.colDetails[colKey]) row.colDetails[colKey] = [];
         row.colDetails[colKey].push({
@@ -483,8 +554,10 @@ export const Reports: React.FC<ReportsProps> = ({
           productLabel: [rawBrand, rawModel].filter(Boolean).join(' ') || 'Item',
           serialOrHsn: item.serialNumber || item.hsnCode || 'N/A',
           qty,
+          mrpValue: mrpAmt,
+          discountAmount: lineDiscountAmt,
           taxableValue: taxableAmt,
-          totalAmount: totalAmt,
+          totalAmount: netPayableAmt,
         });
       });
     });
@@ -497,7 +570,7 @@ export const Reports: React.FC<ReportsProps> = ({
       haRows: sortedRows,
       availableBrands: Array.from(brandSet).sort((a, b) => a.localeCompare(b)),
     };
-  }, [invoices, hospitals, rangeStartISO, rangeEndISO, granularity, isInvalidRange, categoryFilter, groupMode, brandFilter, searchTerm, activeReport]);
+  }, [invoices, hospitals, inventoryPriceMap, rangeStartISO, rangeEndISO, granularity, isInvalidRange, categoryFilter, groupMode, brandFilter, searchTerm, activeReport]);
 
   // Report 2: Hospital Sales Matrix
   const { hospRows, availableHospitals } = useMemo(() => {
@@ -518,6 +591,8 @@ export const Reports: React.FC<ReportsProps> = ({
       brand: string;
       serialOrHsn: string;
       qty: number;
+      mrpValue: number;
+      discountAmount: number;
       taxableValue: number;
       totalAmount: number;
     }) => {
@@ -553,9 +628,12 @@ export const Reports: React.FC<ReportsProps> = ({
       row.colQty[params.colKey] = (row.colQty[params.colKey] || 0) + params.qty;
       row.colAmount[params.colKey] = (row.colAmount[params.colKey] || 0) + params.totalAmount;
       row.colTaxable[params.colKey] = (row.colTaxable[params.colKey] || 0) + params.taxableValue;
+      row.colMrp[params.colKey] = (row.colMrp[params.colKey] || 0) + params.mrpValue;
       row.totalQty += params.qty;
       row.totalAmount += params.totalAmount;
       row.totalTaxable += params.taxableValue;
+      row.totalMrp += params.mrpValue;
+      row.totalDiscount += params.discountAmount;
 
       if (!row.colDetails[params.colKey]) row.colDetails[params.colKey] = [];
       row.colDetails[params.colKey].push({
@@ -567,6 +645,8 @@ export const Reports: React.FC<ReportsProps> = ({
         productLabel: params.productName,
         serialOrHsn: params.serialOrHsn,
         qty: params.qty,
+        mrpValue: params.mrpValue,
+        discountAmount: params.discountAmount,
         taxableValue: params.taxableValue,
         totalAmount: params.totalAmount,
       });
@@ -583,11 +663,20 @@ export const Reports: React.FC<ReportsProps> = ({
         const resolvedHosp = resolvePatientInvoiceHospital(inv);
         if (onlyTaggedHospitals && resolvedHosp.isDirect) return;
 
-        (inv.items || []).forEach(item => {
+        const invItems = inv.items || [];
+        const invLinesRawTotal = invItems.reduce((sum, it) => sum + (Number(it.totalAmount) || 0), 0);
+        const invGlobalDisc = getPatientInvoiceGlobalDiscount(inv, invLinesRawTotal);
+
+        invItems.forEach(item => {
           const prodName = [item.brand, item.model].filter(Boolean).join(' ').trim() || 'Unnamed Product';
           const qty = Number(item.qty) > 0 ? Number(item.qty) : 1;
-          const totalAmt = Number(item.totalAmount) || 0;
-          const taxableAmt = Number(item.taxableValue) || totalAmt;
+          const rawLineTotal = Number(item.totalAmount) || 0;
+          const taxableAmt = Number(item.taxableValue) || rawLineTotal;
+          const mrpAmt = getInvoiceItemMrpValue(item, qty, taxableAmt);
+          const share = invLinesRawTotal > 0 ? rawLineTotal / invLinesRawTotal : invItems.length > 0 ? 1 / invItems.length : 0;
+          const allocatedGlobalDisc = invGlobalDisc * share;
+          const netPayableAmt = Math.max(0, rawLineTotal - allocatedGlobalDisc);
+          const lineDiscountAmt = Math.max(0, mrpAmt - taxableAmt) + allocatedGlobalDisc;
 
           addLineToMatrix({
             source: 'Patient Bill',
@@ -600,8 +689,10 @@ export const Reports: React.FC<ReportsProps> = ({
             brand: (item.brand || '').trim(),
             serialOrHsn: item.serialNumber || item.hsnCode || 'N/A',
             qty,
+            mrpValue: mrpAmt,
+            discountAmount: lineDiscountAmt,
             taxableValue: taxableAmt,
-            totalAmount: totalAmt,
+            totalAmount: netPayableAmt,
           });
         });
       });
@@ -620,10 +711,19 @@ export const Reports: React.FC<ReportsProps> = ({
           (hospitals || []).find(h => h.id === sinv.hospitalId)?.name?.trim() ||
           'Hospital Service';
 
-        (sinv.items || []).forEach(line => {
+        const sinvItems = sinv.items || [];
+        const sinvLinesRawTotal = sinvItems.reduce((sum, ln) => sum + (Number(ln.amount) || 0), 0);
+        const sinvGlobalDisc = getServiceInvoiceGlobalDiscount(sinv, sinvLinesRawTotal);
+
+        sinvItems.forEach(line => {
           const qty = Number(line.qty) > 0 ? Number(line.qty) : 1;
-          const totalAmt = Number(line.amount) || 0;
-          const taxableAmt = Number(line.taxableAmount) || totalAmt;
+          const rawLineTotal = Number(line.amount) || 0;
+          const taxableAmt = Number(line.taxableAmount) || rawLineTotal;
+          const mrpAmt = Number(line.rate) > 0 ? Number(line.rate) * qty : taxableAmt + (Number(line.discount) || 0);
+          const share = sinvLinesRawTotal > 0 ? rawLineTotal / sinvLinesRawTotal : sinvItems.length > 0 ? 1 / sinvItems.length : 0;
+          const allocatedGlobalDisc = sinvGlobalDisc * share;
+          const netPayableAmt = Math.max(0, rawLineTotal - allocatedGlobalDisc);
+          const lineDiscountAmt = Math.max(0, mrpAmt - taxableAmt) + allocatedGlobalDisc;
 
           addLineToMatrix({
             source: 'Service Bill',
@@ -636,8 +736,10 @@ export const Reports: React.FC<ReportsProps> = ({
             brand: 'Service',
             serialOrHsn: line.hsn || '9993',
             qty,
+            mrpValue: mrpAmt,
+            discountAmount: lineDiscountAmt,
             taxableValue: taxableAmt,
-            totalAmount: totalAmt,
+            totalAmount: netPayableAmt,
           });
         });
       });
@@ -657,6 +759,7 @@ export const Reports: React.FC<ReportsProps> = ({
     invoices,
     serviceInvoices,
     hospitals,
+    inventoryPriceMap,
     rangeStartISO,
     rangeEndISO,
     granularity,
@@ -675,54 +778,68 @@ export const Reports: React.FC<ReportsProps> = ({
     const colQty: Record<string, number> = {};
     const colAmount: Record<string, number> = {};
     const colTaxable: Record<string, number> = {};
+    const colMrp: Record<string, number> = {};
     let grandQty = 0;
     let grandAmount = 0;
     let grandTaxable = 0;
-    let topEntry: { name: string; qty: number; amount: number } | null = null;
+    let grandMrp = 0;
+    let grandDiscount = 0;
+    let topEntry: { name: string; qty: number; amount: number; mrp: number } | null = null;
 
     rows.forEach(r => {
       matrixColumns.forEach(col => {
         colQty[col.key] = (colQty[col.key] || 0) + (r.colQty[col.key] || 0);
         colAmount[col.key] = (colAmount[col.key] || 0) + (r.colAmount[col.key] || 0);
         colTaxable[col.key] = (colTaxable[col.key] || 0) + (r.colTaxable[col.key] || 0);
+        colMrp[col.key] = (colMrp[col.key] || 0) + (r.colMrp[col.key] || 0);
       });
       grandQty += r.totalQty;
       grandAmount += r.totalAmount;
       grandTaxable += r.totalTaxable;
+      grandMrp += r.totalMrp;
+      grandDiscount += r.totalDiscount;
 
       const label = r.hospitalName ? `${r.productName} (${r.hospitalName})` : r.productName;
       if (
         !topEntry ||
-        (metricMode === 'QTY' ? r.totalQty > topEntry.qty : r.totalAmount > topEntry.amount)
+        (metricMode === 'QTY'
+          ? r.totalQty > topEntry.qty
+          : metricMode === 'MRP'
+          ? r.totalMrp > topEntry.mrp
+          : r.totalAmount > topEntry.amount)
       ) {
-        topEntry = { name: label, qty: r.totalQty, amount: r.totalAmount };
+        topEntry = { name: label, qty: r.totalQty, amount: r.totalAmount, mrp: r.totalMrp };
       }
     });
 
-    return { colQty, colAmount, colTaxable, grandQty, grandAmount, grandTaxable, topEntry };
+    return { colQty, colAmount, colTaxable, colMrp, grandQty, grandAmount, grandTaxable, grandMrp, grandDiscount, topEntry };
   }, [rows, matrixColumns, metricMode]);
 
   const getCellValue = (row: MatrixRow, colKey: string) => {
     if (metricMode === 'QTY') return row.colQty[colKey] || 0;
     if (metricMode === 'TAXABLE') return row.colTaxable[colKey] || 0;
+    if (metricMode === 'MRP') return row.colMrp[colKey] || 0;
     return row.colAmount[colKey] || 0;
   };
 
   const getRowTotal = (row: MatrixRow) => {
     if (metricMode === 'QTY') return row.totalQty;
     if (metricMode === 'TAXABLE') return row.totalTaxable;
+    if (metricMode === 'MRP') return row.totalMrp;
     return row.totalAmount;
   };
 
   const getColTotal = (colKey: string) => {
     if (metricMode === 'QTY') return totals.colQty[colKey] || 0;
     if (metricMode === 'TAXABLE') return totals.colTaxable[colKey] || 0;
+    if (metricMode === 'MRP') return totals.colMrp[colKey] || 0;
     return totals.colAmount[colKey] || 0;
   };
 
   const getGrandTotal = () => {
     if (metricMode === 'QTY') return totals.grandQty;
     if (metricMode === 'TAXABLE') return totals.grandTaxable;
+    if (metricMode === 'MRP') return totals.grandMrp;
     return totals.grandAmount;
   };
 
@@ -746,6 +863,8 @@ export const Reports: React.FC<ReportsProps> = ({
         ? 'Units (Qty)'
         : metricMode === 'TAXABLE'
         ? 'Taxable Value (INR)'
+        : metricMode === 'MRP'
+        ? 'MRP Value (INR)'
         : 'Sales Value (INR)';
 
     const escapeHtml = (str: string) =>
@@ -754,7 +873,7 @@ export const Reports: React.FC<ReportsProps> = ({
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
 
-    const totalColSpan = (isHospitalTab ? 3 : 2) + matrixColumns.length + 1;
+    const totalColSpan = (isHospitalTab ? 3 : 2) + matrixColumns.length + 3;
 
     const bodyRowsHtml =
       rows.length > 0
@@ -776,6 +895,8 @@ export const Reports: React.FC<ReportsProps> = ({
               })
               .join('')}
             <td style="border:1px solid #000;text-align:right;padding:4px;font-weight:bold;background:#f1f5f9;">${formatExportNumeric(getRowTotal(r))}</td>
+            <td style="border:1px solid #000;text-align:right;padding:4px;font-weight:bold;background:#eef2ff;">${Number(r.totalMrp.toFixed(2))}</td>
+            <td style="border:1px solid #000;text-align:right;padding:4px;font-weight:bold;background:#ecfdf5;">${Number(r.totalAmount.toFixed(2))}</td>
           </tr>`
             )
             .join('')
@@ -802,6 +923,8 @@ export const Reports: React.FC<ReportsProps> = ({
                 }
                 <th colspan="${matrixColumns.length}" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;font-size:13pt;">Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}</th>
                 <th rowspan="2" style="border:1px solid #000;background:#d9e1f2;padding:6px;text-align:center;vertical-align:middle;">Total</th>
+                <th rowspan="2" style="border:1px solid #000;background:#c7d2fe;padding:6px;text-align:center;vertical-align:middle;min-width:110px;">Total MRP (INR)</th>
+                <th rowspan="2" style="border:1px solid #000;background:#bbf7d0;padding:6px;text-align:center;vertical-align:middle;min-width:120px;">Net Payable After Disc. (INR)</th>
               </tr>
               <tr>
                 ${matrixColumns
@@ -831,6 +954,8 @@ export const Reports: React.FC<ReportsProps> = ({
                   )
                   .join('')}
                 <td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${formatExportNumeric(getGrandTotal())}</td>
+                <td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${Number(totals.grandMrp.toFixed(2))}</td>
+                <td style="border:1px solid #000;background:#ffff00;padding:5px;text-align:right;font-weight:bold;">${Number(totals.grandAmount.toFixed(2))}</td>
               </tr>
             </tfoot>
           </table>
@@ -852,12 +977,12 @@ export const Reports: React.FC<ReportsProps> = ({
   const exportToCSV = () => {
     const escapeCSV = (val: string | number) => `"${String(val ?? '').replace(/"/g, '""')}"`;
     const titleRow = isHospitalTab
-      ? ['', '', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), '']
-      : ['', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), ''];
+      ? ['', '', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), '', '', '']
+      : ['', `Sales Report for the period of ${periodStartLabel} to ${periodEndLabel}`, ...matrixColumns.map(() => ''), '', '', ''];
 
     const headerRow = isHospitalTab
-      ? ['Sl No', 'Product Name', 'Hospital Name', ...matrixColumns.map(c => c.label), 'Total']
-      : ['Sl No', 'Product Name', ...matrixColumns.map(c => c.label), 'Total'];
+      ? ['Sl No', 'Product Name', 'Hospital Name', ...matrixColumns.map(c => c.label), 'Total', 'Total MRP (INR)', 'Net Payable After Disc. (INR)']
+      : ['Sl No', 'Product Name', ...matrixColumns.map(c => c.label), 'Total', 'Total MRP (INR)', 'Net Payable After Disc. (INR)'];
 
     const dataRows = rows.map((r, idx) =>
       isHospitalTab
@@ -870,6 +995,8 @@ export const Reports: React.FC<ReportsProps> = ({
               return v > 0 ? formatExportNumeric(v) : '';
             }),
             formatExportNumeric(getRowTotal(r)),
+            Number(r.totalMrp.toFixed(2)),
+            Number(r.totalAmount.toFixed(2)),
           ]
         : [
             idx + 1,
@@ -879,12 +1006,14 @@ export const Reports: React.FC<ReportsProps> = ({
               return v > 0 ? formatExportNumeric(v) : '';
             }),
             formatExportNumeric(getRowTotal(r)),
+            Number(r.totalMrp.toFixed(2)),
+            Number(r.totalAmount.toFixed(2)),
           ]
     );
 
     const totalRow = isHospitalTab
-      ? ['', escapeCSV('Total'), '', ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal())]
-      : ['', escapeCSV('Total'), ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal())];
+      ? ['', escapeCSV('Total'), '', ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal()), Number(totals.grandMrp.toFixed(2)), Number(totals.grandAmount.toFixed(2))]
+      : ['', escapeCSV('Total'), ...matrixColumns.map(col => formatExportNumeric(getColTotal(col.key))), formatExportNumeric(getGrandTotal()), Number(totals.grandMrp.toFixed(2)), Number(totals.grandAmount.toFixed(2))];
 
     const csv = '\uFEFF' + [titleRow, headerRow, ...dataRows, totalRow].map(r => r.join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -1129,6 +1258,7 @@ export const Reports: React.FC<ReportsProps> = ({
                 { id: 'QTY' as MetricMode, label: 'Units (Qty)' },
                 { id: 'AMOUNT' as MetricMode, label: 'Sales Amount (₹)' },
                 { id: 'TAXABLE' as MetricMode, label: 'Taxable (₹)' },
+                { id: 'MRP' as MetricMode, label: 'MRP Value (₹)' },
               ].map(opt => (
                 <button
                   key={opt.id}
@@ -1258,7 +1388,7 @@ export const Reports: React.FC<ReportsProps> = ({
       </div>
 
       {/* KPI Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 print:hidden">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 print:hidden">
         <div className="bg-white p-4 rounded-xl border shadow-sm">
           <p className="text-[10px] font-black uppercase tracking-widest text-gray-400">Report Period</p>
           <p className="text-base font-black text-slate-800 mt-1">{periodTitle}</p>
@@ -1275,12 +1405,22 @@ export const Reports: React.FC<ReportsProps> = ({
           </p>
         </div>
 
-        <div className="bg-white p-4 rounded-xl border shadow-sm">
-          <p className="text-[10px] font-black uppercase tracking-widest text-emerald-600 flex items-center gap-1">
-            <IndianRupee size={13} /> Total Sales Value
+        <div className="bg-indigo-50/70 p-4 rounded-xl border border-indigo-200 shadow-sm">
+          <p className="text-[10px] font-black uppercase tracking-widest text-indigo-700 flex items-center gap-1">
+            <IndianRupee size={13} /> Total MRP Value
           </p>
-          <p className="text-2xl font-black text-emerald-700 mt-1">₹{Math.round(totals.grandAmount).toLocaleString('en-IN')}</p>
-          <p className="text-[11px] font-semibold text-gray-400 mt-0.5">Taxable: ₹{Math.round(totals.grandTaxable).toLocaleString('en-IN')}</p>
+          <p className="text-2xl font-black text-indigo-900 mt-1">₹{Math.round(totals.grandMrp).toLocaleString('en-IN')}</p>
+          <p className="text-[11px] font-semibold text-indigo-600 mt-0.5">
+            Disc: ₹{Math.round(totals.grandDiscount).toLocaleString('en-IN')}
+          </p>
+        </div>
+
+        <div className="bg-emerald-50/70 p-4 rounded-xl border border-emerald-200 shadow-sm">
+          <p className="text-[10px] font-black uppercase tracking-widest text-emerald-700 flex items-center gap-1">
+            <IndianRupee size={13} /> Net Payable (After Disc.)
+          </p>
+          <p className="text-2xl font-black text-emerald-800 mt-1">₹{Math.round(totals.grandAmount).toLocaleString('en-IN')}</p>
+          <p className="text-[11px] font-semibold text-emerald-700/80 mt-0.5">Taxable: ₹{Math.round(totals.grandTaxable).toLocaleString('en-IN')}</p>
         </div>
 
         <div className="bg-white p-4 rounded-xl border shadow-sm">
@@ -1305,7 +1445,13 @@ export const Reports: React.FC<ReportsProps> = ({
             <span>
               {isHospitalTab ? 'Hospital Sales Matrix' : 'Hearing Aid Sales Matrix'} • Showing:{' '}
               <strong className="text-slate-700">
-                {metricMode === 'QTY' ? 'Quantity (Units Sold)' : metricMode === 'TAXABLE' ? 'Taxable Sales Value (₹)' : 'Total Sales Value (₹)'}
+                {metricMode === 'QTY'
+                  ? 'Quantity (Units Sold)'
+                  : metricMode === 'TAXABLE'
+                  ? 'Taxable Sales Value (₹)'
+                  : metricMode === 'MRP'
+                  ? 'MRP Value (₹)'
+                  : 'Total Sales Value (₹)'}
               </strong>
             </span>
             <span className="px-2 py-0.5 rounded bg-blue-50 text-[#3159a6] border border-blue-200 text-[10px] font-bold">
@@ -1353,9 +1499,21 @@ export const Reports: React.FC<ReportsProps> = ({
                 </th>
                 <th
                   rowSpan={2}
-                  className="sticky right-0 z-20 bg-[#d9e1f2] border border-slate-400 px-3 py-2 text-center font-bold text-slate-900 min-w-[76px] shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.12)]"
+                  className="bg-[#d9e1f2] border border-slate-400 px-3 py-2 text-center font-bold text-slate-900 min-w-[76px]"
                 >
                   Total
+                </th>
+                <th
+                  rowSpan={2}
+                  className="bg-[#c7d2fe] border border-slate-400 px-3 py-2 text-center font-bold text-indigo-950 min-w-[96px]"
+                >
+                  Total MRP (₹)
+                </th>
+                <th
+                  rowSpan={2}
+                  className="sticky right-0 z-20 bg-[#bbf7d0] border border-slate-400 px-3 py-2 text-center font-bold text-emerald-950 min-w-[112px] shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.12)]"
+                >
+                  Net Payable (₹)
                 </th>
               </tr>
               <tr>
@@ -1380,7 +1538,7 @@ export const Reports: React.FC<ReportsProps> = ({
             <tbody>
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={(isHospitalTab ? 3 : 2) + matrixColumns.length + 1} className="border border-slate-300 py-14 px-6 text-center text-slate-400 italic text-sm">
+                  <td colSpan={(isHospitalTab ? 3 : 2) + matrixColumns.length + 3} className="border border-slate-300 py-14 px-6 text-center text-slate-400 italic text-sm">
                     No {isHospitalTab ? 'Hospital' : categoryFilter === 'HEARING_AIDS' ? 'Hearing Aid' : 'Product'} sales found for {periodStartLabel} to {periodEndLabel}.
                   </td>
                 </tr>
@@ -1441,8 +1599,14 @@ export const Reports: React.FC<ReportsProps> = ({
                         </td>
                       );
                     })}
-                    <td className="sticky right-0 z-10 bg-slate-50 group-hover:bg-blue-50 border border-slate-300 px-3 py-1.5 text-right font-black text-slate-900 tabular-nums shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.08)]">
+                    <td className="bg-slate-50 group-hover:bg-blue-50 border border-slate-300 px-3 py-1.5 text-right font-black text-slate-900 tabular-nums">
                       {formatMetricValue(getRowTotal(row), true)}
+                    </td>
+                    <td className="bg-indigo-50/70 group-hover:bg-indigo-100/70 border border-slate-300 px-3 py-1.5 text-right font-bold text-indigo-900 tabular-nums whitespace-nowrap">
+                      {Math.round(row.totalMrp).toLocaleString('en-IN')}
+                    </td>
+                    <td className="sticky right-0 z-10 bg-emerald-50/80 group-hover:bg-emerald-100/80 border border-slate-300 px-3 py-1.5 text-right font-black text-emerald-900 tabular-nums shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.08)] whitespace-nowrap">
+                      {Math.round(row.totalAmount).toLocaleString('en-IN')}
                     </td>
                   </tr>
                 ))
@@ -1473,8 +1637,14 @@ export const Reports: React.FC<ReportsProps> = ({
                     </td>
                   );
                 })}
-                <td className="sticky right-0 z-10 bg-[#ffff00] border border-slate-400 px-3 py-2 text-right font-black tabular-nums shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.12)]">
+                <td className="bg-[#ffff00] border border-slate-400 px-3 py-2 text-right font-black tabular-nums">
                   {formatMetricValue(getGrandTotal(), true)}
+                </td>
+                <td className="bg-[#ffff00] border border-slate-400 px-3 py-2 text-right font-black text-indigo-950 tabular-nums whitespace-nowrap">
+                  {Math.round(totals.grandMrp).toLocaleString('en-IN')}
+                </td>
+                <td className="sticky right-0 z-10 bg-[#ffff00] border border-slate-400 px-3 py-2 text-right font-black text-emerald-950 tabular-nums shadow-[-2px_0_4px_-2px_rgba(0,0,0,0.12)] whitespace-nowrap">
+                  {Math.round(totals.grandAmount).toLocaleString('en-IN')}
                 </td>
               </tr>
             </tfoot>
@@ -1511,6 +1681,7 @@ export const Reports: React.FC<ReportsProps> = ({
                     <th className="p-3">Hospital</th>
                     <th className="p-3">Item / Serial</th>
                     <th className="p-3 text-center">Qty</th>
+                    <th className="p-3 text-right">MRP (₹)</th>
                     <th className="p-3 text-right">Taxable</th>
                     <th className="p-3 text-right">Total (₹)</th>
                   </tr>
@@ -1555,7 +1726,13 @@ export const Reports: React.FC<ReportsProps> = ({
                         <div className="text-[10px] font-mono text-slate-400">{entry.serialOrHsn}</div>
                       </td>
                       <td className="p-3 text-center font-bold">{entry.qty}</td>
-                      <td className="p-3 text-right text-slate-600">₹{Math.round(entry.taxableValue).toLocaleString('en-IN')}</td>
+                      <td className="p-3 text-right font-bold text-indigo-700">₹{Math.round(entry.mrpValue).toLocaleString('en-IN')}</td>
+                      <td className="p-3 text-right text-slate-600">
+                        <div>₹{Math.round(entry.taxableValue).toLocaleString('en-IN')}</div>
+                        {entry.discountAmount > 0 && (
+                          <div className="text-[9px] font-bold text-rose-500">Disc: -₹{Math.round(entry.discountAmount).toLocaleString('en-IN')}</div>
+                        )}
+                      </td>
                       <td className="p-3 text-right font-black text-emerald-700">₹{Math.round(entry.totalAmount).toLocaleString('en-IN')}</td>
                     </tr>
                   ))}
@@ -1563,12 +1740,18 @@ export const Reports: React.FC<ReportsProps> = ({
               </table>
             </div>
 
-            <div className="bg-slate-50 px-6 py-3 border-t flex justify-between items-center text-xs font-bold text-slate-600">
+            <div className="bg-slate-50 px-6 py-3 border-t flex flex-wrap justify-between items-center gap-3 text-xs font-bold text-slate-600">
               <span>
                 Total Units: {selectedCell.entries.reduce((s, e) => s + e.qty, 0)}
               </span>
-              <span>
-                Total Amount: ₹{Math.round(selectedCell.entries.reduce((s, e) => s + e.totalAmount, 0)).toLocaleString('en-IN')}
+              <span className="text-indigo-700">
+                Total MRP: ₹{Math.round(selectedCell.entries.reduce((s, e) => s + e.mrpValue, 0)).toLocaleString('en-IN')}
+              </span>
+              <span className="text-rose-600">
+                Discount: ₹{Math.round(totals.grandDiscount > 0 ? selectedCell.entries.reduce((s, e) => s + e.discountAmount, 0) : 0).toLocaleString('en-IN')}
+              </span>
+              <span className="text-emerald-700">
+                Net Payable (After Disc.): ₹{Math.round(selectedCell.entries.reduce((s, e) => s + e.totalAmount, 0)).toLocaleString('en-IN')}
               </span>
             </div>
           </div>
