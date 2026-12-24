@@ -6,6 +6,7 @@ import {
   CheckCircle, Store, Tag, List, ShieldAlert, Printer, ChevronRight, Check, CheckSquare, 
   PlusCircle, Edit3, ArrowLeft, Ban, AlertCircle, Eye, Download, Info
 } from 'lucide-react';
+import { PurchaseVendorReport } from './PurchaseVendorReport';
 
 interface PurchasesProps {
   vendors: Vendor[];
@@ -75,7 +76,7 @@ export const Purchases: React.FC<PurchasesProps> = ({
     );
   }
 
-  const [activeTab, setActiveTab] = useState<'purchases' | 'po' | 'vendors'>('purchases');
+  const [activeTab, setActiveTab] = useState<'purchases' | 'po' | 'vendors' | 'report'>('purchases');
   const [showVendorModal, setShowVendorModal] = useState(false);
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
   
@@ -582,14 +583,23 @@ export const Purchases: React.FC<PurchasesProps> = ({
           <p className="text-xs text-gray-400 font-black uppercase tracking-widest mt-1">Vendor Network & Stock Inward</p>
         </div>
         
-        <div className="flex bg-gray-100 p-1 rounded-xl border">
+        <div className="flex flex-wrap bg-gray-100 p-1 rounded-xl border">
           <button onClick={() => { setActiveTab('purchases'); setViewPoMode('list'); }} className={`px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${activeTab === 'purchases' ? 'bg-primary text-white shadow-md' : 'text-gray-500'}`}>Purchase Entries</button>
           <button onClick={() => { setActiveTab('po'); setViewPoMode('list'); }} className={`px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${activeTab === 'po' ? 'bg-primary text-white shadow-md' : 'text-gray-500'}`}>Purchase Orders (PO)</button>
           <button onClick={() => { setActiveTab('vendors'); setViewPoMode('list'); }} className={`px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${activeTab === 'vendors' ? 'bg-primary text-white shadow-md' : 'text-gray-500'}`}>Vendor Registry</button>
+          <button onClick={() => { setActiveTab('report'); setViewPoMode('list'); }} className={`px-5 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition ${activeTab === 'report' ? 'bg-primary text-white shadow-md' : 'text-gray-500'}`}>Vendor Report</button>
         </div>
       </div>
 
       {/* ========== Active View Router ========== */}
+      {activeTab === 'report' && (
+        <PurchaseVendorReport
+          vendors={vendors}
+          purchases={purchases}
+          logo={logo}
+        />
+      )}
+
       {activeTab === 'vendors' && (
         <div className="space-y-6 animate-fade-in print:hidden">
            <div className="flex gap-4">
