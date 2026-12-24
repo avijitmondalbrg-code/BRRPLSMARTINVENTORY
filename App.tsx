@@ -264,7 +264,7 @@ const App: React.FC = () => {
   const COLLECTIONS_PER_VIEW: Record<string, string[]> = {
     'front-cover': ['settings'],
     'dashboard': ['inventory', 'invoices', 'stockTransfers', 'quotations', 'leads'],
-    'inventory': ['inventory'],
+    'inventory': ['inventory', 'purchases'],
     'assets': ['companyAssets'],
     'asset-transfer': ['companyAssets', 'assetTransfers'],
     'advance-booking': ['advanceBookings', 'patients'],
@@ -1609,7 +1609,7 @@ service cloud.firestore {
           ) : (
             <ErrorBoundary>
               {activeView === 'dashboard' && <Dashboard inventory={inventory} invoices={invoices} stockTransfers={stockTransfers} quotations={quotations} leads={leads} logo={companyLogo} />}
-              {activeView === 'inventory' && <Inventory inventory={inventory} onAdd={handleAddInventory} onUpdate={handleUpdateInventoryItem} onDelete={handleDeleteInventoryItem} userRole={userRole!} />}
+              {activeView === 'inventory' && <Inventory inventory={inventory} purchases={purchases} logo={companyLogo} onAdd={handleAddInventory} onUpdate={handleUpdateInventoryItem} onDelete={handleDeleteInventoryItem} userRole={userRole!} />}
               {activeView === 'assets' && <CompanyAssets assets={companyAssets} onAdd={handleAddCompanyAsset} onUpdate={handleUpdateCompanyAsset} onDelete={handleDeleteCompanyAsset} userRole={userRole!} />}
               {activeView === 'asset-transfer' && <AssetTransfer assets={companyAssets} transferHistory={assetTransfers} onTransfer={handleAssetTransfer} />}
               {activeView === 'advance-booking' && <AdvanceBookings bookings={advanceBookings} patients={patients} onAddBooking={handleAddAdvanceBooking} onUpdateBooking={handleUpdateAdvanceBooking} onDeleteBooking={handleDeleteAdvanceBooking} userRole={userRole!} logo={companyLogo} signature={companySignature} />}
